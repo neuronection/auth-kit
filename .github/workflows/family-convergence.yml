@@ -18,15 +18,6 @@ on:
       - 'scripts/check-family-convergence.sh'
       - '.github/workflows/family-convergence.yml'
   pull_request:
-    paths:
-      - 'backend/**'
-      - 'frontend/src/**'
-      - 'scripts/**'
-      - 'docker/**'
-      - 'pyproject.toml'
-      - 'uv.lock'
-      - 'scripts/check-family-convergence.sh'
-      - '.github/workflows/family-convergence.yml'
   workflow_dispatch:
 
 jobs:
