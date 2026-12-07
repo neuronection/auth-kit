@@ -20,6 +20,12 @@ on:
   pull_request:
   workflow_dispatch:
 
+# Cancel superseded PR convergence runs; never cancel a main or manual run
+# (plan 81). Group is distinct from ci.yml so a CI push cannot cancel this.
+concurrency:
+  group: family-convergence-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   converge:
     runs-on: ubuntu-latest

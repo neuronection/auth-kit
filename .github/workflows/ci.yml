@@ -6,6 +6,13 @@ on:
   schedule:
     - cron: "0 4 * * 1"
 
+# Cancel superseded PR validation; never cancel a main, scheduled or manual
+# run — a release step may read the merged-SHA result (plan 81). Same shape as
+# Career/Study/Desktop's CI.
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   gate:
     runs-on: ubuntu-latest
