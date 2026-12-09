@@ -116,6 +116,8 @@ def register(body: RegisterIn, request: Request) -> JSONResponse:
             auth_mode=AuthMode.PASSWORD,
             label="register",
             client_label=device_hint(request.headers.get("user-agent")),
+            ip=_client_ip(request, kit),
+            user_agent=request.headers.get("user-agent"),
         ),
     )
 
@@ -172,6 +174,8 @@ def login(body: LoginIn, request: Request) -> JSONResponse:
             auth_mode=AuthMode.PASSWORD,
             label="login",
             client_label=device_hint(request.headers.get("user-agent")),
+            ip=_client_ip(request, kit),
+            user_agent=request.headers.get("user-agent"),
         ),
     )
 
@@ -338,5 +342,12 @@ def demo_login(request: Request) -> JSONResponse:
         kit,
         user,
         status_code=200,
-        tokens=issue_session(kit, user, auth_mode=AuthMode.DEMO, label="demo"),
+        tokens=issue_session(
+            kit,
+            user,
+            auth_mode=AuthMode.DEMO,
+            label="demo",
+            ip=_client_ip(request, kit),
+            user_agent=request.headers.get("user-agent"),
+        ),
     )

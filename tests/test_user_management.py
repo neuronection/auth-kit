@@ -19,11 +19,13 @@ from typing import Any
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from sqlalchemy import update
 
 from nx_auth.install import audit_rows
 from nx_auth.passwords import hash_password
 from nx_auth.session_flow import device_hint
 from nx_auth.sqlalchemy_stores import (
+    AuthSessionRow,
     SqlInstanceStore,
     SqlProfileStore,
     SqlSessionStore,
@@ -99,6 +101,9 @@ def test_me_sessions_list_shape_and_current(app: FastAPI) -> None:
         assert set(entry) == {
             "id",
             "client_label",
+            "ip",
+            "user_agent",
+            "last_seen_at",
             "created_at",
             "expires_at",
             "revoked_at",
@@ -106,6 +111,9 @@ def test_me_sessions_list_shape_and_current(app: FastAPI) -> None:
         }
         assert entry["current"] is True
         assert entry["client_label"] == "StudyDesk/2.1"
+        assert entry["ip"] == "testclient"
+        assert entry["user_agent"] == "StudyDesk/2.1"
+        assert entry["last_seen_at"] is not None
         assert entry["created_at"] is not None
         assert entry["expires_at"] is not None
         assert entry["revoked_at"] is None
@@ -188,6 +196,80 @@ def test_me_sessions_revoke_current_clears_cookies(app: FastAPI) -> None:
         row = SqlSessionStore(app.state.test_factory).get(current)
         assert row is not None
         assert row.revoked_at is not None
+
+
+def test_me_sessions_last_seen_is_throttled(app: FastAPI) -> None:
+    with TestClient(app) as client:
+        register(client)
+        family = sessions_of(client)[0]["id"]
+        first = sessions_of(client)[0]["last_seen_at"]
+        assert first is not None
+        # A second immediate verification is inside the 5-minute window —
+        # the store's conditional UPDATE leaves the stamp alone.
+        assert sessions_of(client)[0]["last_seen_at"] == first
+        # Age the row past the interval; the next verification stamps it.
+        factory = app.state.test_factory
+        with factory() as session:
+            session.execute(
+                update(AuthSessionRow)
+                .where(AuthSessionRow.id == family)
+                .values(last_seen_at=datetime.now(UTC) - timedelta(minutes=10))
+            )
+            session.commit()
+        moved = sessions_of(client)[0]["last_seen_at"]
+        assert moved is not None
+        assert moved != first
+
+
+def test_me_sessions_revoke_others_keeps_caller_and_does_not_bump_ver(app: FastAPI) -> None:
+    with TestClient(app) as kept:
+        register(kept)
+        kept_access = kept.cookies.get("nx_access")
+        kept_family = sessions_of(kept)[0]["id"]
+        with TestClient(app) as doomed:
+            login = doomed.post(
+                "/api/v1/auth/login", json={"email": EMAIL, "password": PASSWORD}
+            )
+            assert login.status_code == 200
+            doomed_refresh = doomed.cookies.get("nx_refresh")
+            doomed_family = sessions_of(doomed)[0]["id"]
+            swept = kept.post(
+                "/api/v1/me/sessions/revoke-others", headers=csrf_headers(kept)
+            )
+            assert swept.status_code == 200
+            assert swept.json() == {"revoked": 1}
+            # the caller's family and credentials are untouched
+            assert kept.cookies.get("nx_access") == kept_access
+            assert kept.get("/api/v1/auth/me").status_code == 200
+        # the other family's refresh chain is dead …
+        assert refresh_probe(app, doomed_refresh).status_code == 401
+        # … while the kept family still rotates and serves
+        assert refresh_probe(app, kept.cookies.get("nx_refresh")).status_code == 200
+        assert access_probe(app, kept_access).status_code == 200
+        entries = {entry["id"]: entry for entry in sessions_of(kept)}
+        assert entries[kept_family]["revoked_at"] is None
+        assert entries[doomed_family]["revoked_at"] is not None
+        # the revoked family no longer serves its device facts
+        assert entries[doomed_family]["ip"] is None
+        assert entries[doomed_family]["user_agent"] is None
+    assert "auth.session_revoke_others" in admin_actions(app)
+
+
+def test_me_sessions_revoke_others_leaves_other_users_alone(app: FastAPI) -> None:
+    with TestClient(app) as first:
+        register(first)
+        with TestClient(app) as second:
+            register(second, email=PLAIN_EMAIL)
+            second_family = sessions_of(second)[0]["id"]
+            swept = first.post(
+                "/api/v1/me/sessions/revoke-others", headers=csrf_headers(first)
+            )
+            assert swept.status_code == 200
+            # no other family of the caller existed; the other user is intact
+            assert swept.json() == {"revoked": 0}
+            assert sessions_of(second)[0]["id"] == second_family
+            assert sessions_of(second)[0]["revoked_at"] is None
+            assert second.get("/api/v1/auth/me").status_code == 200
 
 
 # ---------------------------------------------------------------------------
@@ -329,6 +411,14 @@ def test_delete_me_wrong_password_403(app: FastAPI, client: TestClient) -> None:
 def test_delete_me_cascades_and_clears_cookies(app: FastAPI) -> None:
     with TestClient(app) as client:
         created = register(client).json()
+        # The caller is the first (admin) user; the last-admin guard would
+        # refuse their deletion, so add a second admin directly (no ver bump
+        # and no extra session — the cascade is what this test proves).
+        SqlUserStore(app.state.test_factory).create(
+            email=SECOND_ADMIN_EMAIL,
+            password_hash=hash_password(PASSWORD),
+            is_admin=True,
+        )
         with TestClient(app) as other:
             register(other, email=PLAIN_EMAIL)
             deleted = client.request(
@@ -343,6 +433,49 @@ def test_delete_me_cascades_and_clears_cookies(app: FastAPI) -> None:
             # the other account is untouched
             assert other.get("/api/v1/auth/me").status_code == 200
     assert "auth.account_delete" in admin_actions(app)
+
+
+def test_delete_me_last_admin_refused_and_audited(app: FastAPI) -> None:
+    with TestClient(app) as client:
+        admin = register(client).json()
+        denied = client.request(
+            "DELETE", "/api/v1/me", json={"password": PASSWORD}, headers=csrf_headers(client)
+        )
+        assert denied.status_code == 403
+        assert "last admin" in denied.json()["detail"]
+        # nothing was deleted and the session survives
+        assert SqlUserStore(app.state.test_factory).get(admin["id"]) is not None
+        assert client.get("/api/v1/auth/me").status_code == 200
+    refusals = [
+        row
+        for row in audit_rows(app.state.test_engine)
+        if row["action"] == "auth.account_delete" and row["outcome"] == "denied"
+    ]
+    assert any(row["resource"] == admin["id"] for row in refusals)
+
+
+def test_delete_me_non_last_admin_allowed(app: FastAPI) -> None:
+    with TestClient(app) as client:
+        admin = register(client).json()
+        with TestClient(app) as other:
+            plain = register(other, email=PLAIN_EMAIL).json()
+            promoted = client.patch(
+                f"/api/v1/admin/users/{plain['id']}",
+                json={"is_admin": True},
+                headers=csrf_headers(client),
+            )
+            assert promoted.status_code == 200
+            # two admins exist now — the caller may delete their account
+            deleted = client.request(
+                "DELETE",
+                "/api/v1/me",
+                json={"password": PASSWORD},
+                headers=csrf_headers(client),
+            )
+            assert deleted.status_code == 204
+            assert SqlUserStore(app.state.test_factory).get(admin["id"]) is None
+            # the remaining admin is untouched
+            assert SqlUserStore(app.state.test_factory).get(plain["id"]) is not None
 
 
 # ---------------------------------------------------------------------------
@@ -868,6 +1001,7 @@ def test_demo_flow_label_unchanged() -> None:
 def test_me_and_admin_require_session(app: FastAPI) -> None:
     with TestClient(app) as client:
         assert client.get("/api/v1/me/sessions").status_code == 401
+        assert client.post("/api/v1/me/sessions/revoke-others").status_code == 401
         assert (
             client.request(
                 "DELETE", f"/api/v1/me/sessions/{uuid.uuid4()}", json={}
@@ -900,3 +1034,4 @@ def test_new_endpoints_enforce_csrf(app: FastAPI, client: TestClient) -> None:
     assert (
         client.request("DELETE", "/api/v1/me", json={"password": PASSWORD}).status_code == 403
     )
+    assert client.post("/api/v1/me/sessions/revoke-others").status_code == 403

@@ -159,7 +159,9 @@ is_admin, failed_login_attempts, locked_until, token_version,
 created_at)` — `user.public` renders the §12 `PublicUser` shape and
 never exposes hashes/counters/stamps. `SessionRecord(id, user_id,
 refresh_jti_hash, expires_at, absolute_expires_at, revoked_at,
-client_label, created_at)`.
+client_label, ip, user_agent, last_seen_at, created_at)` — the device
+facts are nullable, captured at issuance, and `ip`/`user_agent` are
+cleared on revoke.
 
 `nx_auth.sqlalchemy_stores` ships reference implementations plus
 `create_all(engine)`; products typically copy the mapping and add

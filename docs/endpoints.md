@@ -25,10 +25,11 @@ path-aware CSRF-exempt (stale-jar replacement).
 
 | Method & path | Behavior |
 |---|---|
-| `GET /sessions` | list the user's session families (device labels from `User-Agent`; the current family is marked) |
-| `DELETE /sessions/{family_id}` | revoke one family (204) — used for "sign out this device" |
+| `GET /sessions` | list the user's session families (device label from `User-Agent`, `ip`, `user_agent`, throttled `last_seen_at`; the current family is marked) |
+| `POST /sessions/revoke-others` | revoke every family **except** the caller's (200 `{"revoked": n}`); the current device stays signed in and `ver` is **not** bumped |
+| `DELETE /sessions/{family_id}` | revoke one family (204) — used for "sign out this device"; a foreign/unknown id is a hidden 404 |
 | `PATCH /password` | change password (current password confirmed, policy-checked); other families die and the caller is re-cookied into a fresh family |
-| `DELETE /me` | delete the account (password confirmed, 204); cascades fully |
+| `DELETE /me` | delete the account (password confirmed, 204); cascades fully. A caller who is the **last admin** is refused with 403 (the refusal is audited) |
 
 ## `/api/v1/admin` — guard-railed management (admin required)
 
@@ -92,7 +93,7 @@ appear in the body:
 | Endpoint | Body |
 |---|---|
 | `GET /auth/me` | `PublicUser` (from the verified principal) |
-| `GET /me/sessions` | `[{ "id", "client_label", "created_at", "expires_at", "revoked_at", "current" }]` |
+| `GET /me/sessions` | `[{ "id", "client_label", "ip", "user_agent", "last_seen_at", "created_at", "expires_at", "revoked_at", "current" }]` — `ip`/`user_agent` are cleared on revoke; `last_seen_at` moves at most once per ~5 minutes |
 | `GET /admin/users` | `[{ "id", "email", "full_name", "is_admin", "is_active", "created_at", "activity_count" }]` |
 | `POST /admin/users/{id}/reset-password`, `force-logout`, `DELETE …` | 204, empty |
 | `PATCH /admin/instance` | `PublicUser`/state JSON + audited transition |
@@ -122,7 +123,7 @@ curl -b jar -X POST localhost:8000/api/v1/me/password \
 |---|---|
 | 400 | malformed request (e.g. bad profile binding header at the product layer) |
 | 401 | missing/invalid session, deactivated user, wrong credentials, demo/local-boot on the wrong instance |
-| 403 | CSRF mismatch, non-admin on admin routes, wrong tenant/ownership, non-loopback DIM caller |
+| 403 | CSRF mismatch, non-admin on admin routes, wrong tenant/ownership, non-loopback DIM caller, last-admin self-deletion refusal |
 | 404 | DIM exchange on server entrypoints; foreign resource ids (products must 404 foreign ids so they are indistinguishable from missing ones) |
 | 422 | password policy violations (min length, 72-byte bcrypt cap), schema validation |
 | 423 | locked account; refresh-token replay (family revoked) |

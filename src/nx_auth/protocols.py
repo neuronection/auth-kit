@@ -43,6 +43,12 @@ class SessionRecord:
     absolute_expires_at: datetime
     revoked_at: datetime | None
     client_label: str
+    # Device facts observed at issuance (personal data, §5/§12): `ip` and
+    # `user_agent` are cleared on revoke, `last_seen_at` is the throttled
+    # activity stamp. All nullable — unknown is NULL, never a default.
+    ip: str | None = None
+    user_agent: str | None = None
+    last_seen_at: datetime | None = None
     created_at: datetime | None = None
 
 
@@ -108,11 +114,27 @@ class SessionStore(Protocol):
         expires_at: datetime,
         absolute_expires_at: datetime,
         client_label: str = "",
+        ip: str | None = None,
+        user_agent: str | None = None,
     ) -> str: ...
 
     def get(self, family_id: str) -> SessionRecord | None: ...
 
     def rotate(self, family_id: str, refresh_jti_hash: str, expires_at: datetime) -> None: ...
+
+    def touch(
+        self,
+        family_id: str,
+        *,
+        last_seen_at: datetime,
+        min_interval_seconds: int = 300,
+    ) -> None:
+        """Move a family's `last_seen_at` forward, at most once per
+        `min_interval_seconds` (default ≈5 minutes). Implementations MUST
+        no-op when the stored stamp is fresher than the interval so a busy
+        caller does not write on every request; revoked families are
+        never touched."""
+        ...
 
     def revoke(self, family_id: str) -> None: ...
 

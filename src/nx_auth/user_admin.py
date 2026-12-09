@@ -23,7 +23,12 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from nx_auth.cookies import clear_session_cookies, set_session_cookies
-from nx_auth.deps import auth_rate_guard, get_current_user, require_admin
+from nx_auth.deps import (
+    auth_rate_guard,
+    client_ip_from_request,
+    get_current_user,
+    require_admin,
+)
 from nx_auth.instance import (
     InstanceMode,
     TransitionResult,
@@ -86,6 +91,9 @@ def _session_entry(record: SessionRecord, current_family: str | None) -> dict[st
     return {
         "id": record.id,
         "client_label": record.client_label,
+        "ip": record.ip,
+        "user_agent": record.user_agent,
+        "last_seen_at": _iso(record.last_seen_at),
         "created_at": _iso(record.created_at),
         "expires_at": _iso(record.expires_at),
         "revoked_at": _iso(record.revoked_at),
@@ -170,6 +178,33 @@ def revoke_my_session(
     return response
 
 
+@me_router.post("/sessions/revoke-others")
+def revoke_other_sessions(
+    request: Request, principal: Principal = Depends(get_current_user)
+) -> dict[str, int]:
+    """Sign out every family **except** the caller's (health's semantics).
+
+    Unlike `POST /auth/logout-all` this keeps the current family live and
+    does not bump `users.token_version`, so a user who suspects a lost
+    device does not have to sign in again on the device they are holding.
+    Each revoked family's refresh chain dies immediately and the sweep is
+    audited (`auth.session_revoke_others`).
+    """
+    kit = _kit(request)
+    revoked = 0
+    for record in kit.sessions.list_for_user(principal.user_id):
+        if record.revoked_at is not None or record.id == principal.family_id:
+            continue
+        kit.sessions.revoke(record.id)
+        revoked += 1
+    kit.record(
+        actor=principal.user_id,
+        action="auth.session_revoke_others",
+        resource=principal.user_id,
+    )
+    return {"revoked": revoked}
+
+
 @me_router.patch("/password")
 def change_password(
     body: PasswordChangeIn, request: Request, principal: Principal = Depends(get_current_user)
@@ -196,6 +231,8 @@ def change_password(
         auth_mode=principal.auth_mode,
         label="password-change",
         client_label=device_hint(request.headers.get("user-agent")),
+        ip=client_ip_from_request(request, kit),
+        user_agent=request.headers.get("user-agent"),
     )
     response = JSONResponse(status_code=200, content=updated.public)
     set_session_cookies(
@@ -218,6 +255,17 @@ def delete_me(
         raise HTTPException(status_code=401, detail="Not authenticated")
     auth_rate_guard(request, kit, with_email=user.email)
     _verify_password(kit, user, body.password)
+    # §12 guard rail: the instance never loses its last admin through
+    # self-deletion. Password confirmation and the cascade are unchanged —
+    # this is a refusal in front of them, not a new confirmation.
+    if user.is_admin and kit.users.count_admins() <= 1:
+        kit.record(
+            actor=principal.user_id,
+            action="auth.account_delete",
+            resource=principal.user_id,
+            outcome="denied",
+        )
+        raise HTTPException(status_code=403, detail="Cannot delete the last admin")
     kit.users.delete(user.id)
     kit.record(actor=principal.user_id, action="auth.account_delete", resource=principal.user_id)
     response = Response(status_code=204)
