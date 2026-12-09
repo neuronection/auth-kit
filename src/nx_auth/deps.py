@@ -7,11 +7,35 @@ from fastapi import Depends, HTTPException, Request
 from nx_auth.cookies import cookie_names
 from nx_auth.instance import can_accept_demo, can_accept_local_boot, read_state
 from nx_auth.principal import Principal
-from nx_auth.tokens import AuthMode, TokenError, TokenKind, verify_token
+from nx_auth.tokens import AuthMode, TokenError, TokenKind, now_utc, verify_token
 
 if TYPE_CHECKING:
     from nx_auth.install import AuthKit
     from nx_auth.protocols import UserRecord
+
+#: `last_seen_at` is bookkeeping, not enforcement: write it at most once
+#: per five minutes per family (the conditional UPDATE in the store makes
+#: this correct across processes without a shared cache).
+LAST_SEEN_THROTTLE_SECONDS = 300
+
+
+def _touch_session(kit: AuthKit, family_id: str) -> None:
+    """Stamp activity for a verified family, throttled by the store.
+
+    A failure here must never fail authentication — the activity stamp is
+    advisory. Stores that predate the field (no `touch`) are skipped.
+    """
+    touch = getattr(kit.sessions, "touch", None)
+    if touch is None:
+        return
+    try:
+        touch(
+            family_id,
+            last_seen_at=now_utc(),
+            min_interval_seconds=LAST_SEEN_THROTTLE_SECONDS,
+        )
+    except Exception:  # advisory metadata — never fail authentication on a stamp
+        return
 
 
 def _bearer_token(request: Request) -> str | None:
@@ -51,6 +75,9 @@ def authenticate_session(kit: AuthKit, token: str) -> Principal | None:
     if user is None or not user.is_active or user.token_version != int(claims["ver"]):
         return None
     fid = claims.get("fid")
+    family_id = str(fid) if isinstance(fid, str) and fid else None
+    if family_id is not None:
+        _touch_session(kit, family_id)
     return Principal(
         user_id=user.id,
         email=user.email,
@@ -59,7 +86,7 @@ def authenticate_session(kit: AuthKit, token: str) -> Principal | None:
         is_active=user.is_active,
         ver=user.token_version,
         auth_mode=auth_mode,
-        family_id=str(fid) if isinstance(fid, str) and fid else None,
+        family_id=family_id,
     )
 
 

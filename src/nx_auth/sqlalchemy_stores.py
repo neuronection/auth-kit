@@ -1,6 +1,6 @@
 import threading
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
 from sqlalchemy import (
@@ -14,6 +14,7 @@ from sqlalchemy import (
     Uuid,
     delete,
     func,
+    or_,
     select,
     update,
 )
@@ -69,6 +70,12 @@ class AuthSessionRow(Base):
     absolute_expires_at: Mapped[datetime] = mapped_column(DateTime)
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     client_label: Mapped[str] = mapped_column(String(200), default="", server_default="")
+    # Device facts (§5/§12, personal data): captured at issuance, cleared
+    # on revoke; `last_seen_at` is written on verification at most once per
+    # interval. Nullable because pre-migration rows have no value.
+    ip: Mapped[str | None] = mapped_column(String(45), nullable=True)
+    user_agent: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    last_seen_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     # Product-added column (§5 allows additions): the device list (§12)
     # shows when each family was created.
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
@@ -141,6 +148,9 @@ def _session_record(row: AuthSessionRow) -> SessionRecord:
         or datetime.min.replace(tzinfo=UTC),
         revoked_at=ensure_aware(row.revoked_at),
         client_label=row.client_label,
+        ip=row.ip,
+        user_agent=row.user_agent,
+        last_seen_at=ensure_aware(row.last_seen_at),
         created_at=ensure_aware(row.created_at),
     )
 
@@ -294,6 +304,8 @@ class SqlSessionStore:
         expires_at: datetime,
         absolute_expires_at: datetime,
         client_label: str = "",
+        ip: str | None = None,
+        user_agent: str | None = None,
     ) -> str:
         row = AuthSessionRow(
             id=str(uuid.uuid4()),
@@ -302,6 +314,12 @@ class SqlSessionStore:
             expires_at=expires_at,
             absolute_expires_at=absolute_expires_at,
             client_label=client_label,
+            ip=ip,
+            user_agent=user_agent,
+            # The issuance request is the first activity: seed the stamp so
+            # the device list is meaningful before the first verification.
+            # Stored as naive UTC wall-clock like every other kit DateTime.
+            last_seen_at=datetime.now(UTC).replace(tzinfo=None),
         )
         with self._factory() as session:
             session.add(row)
@@ -320,6 +338,9 @@ class SqlSessionStore:
             if row is not None and row.revoked_at is None:
                 row.refresh_jti_hash = refresh_jti_hash
                 row.expires_at = expires_at
+                # Rotation is activity too (health's semantics): refreshes
+                # are infrequent enough that no extra throttle is needed.
+                row.last_seen_at = datetime.now(UTC).replace(tzinfo=None)
                 session.commit()
 
     def rotate_if_current(
@@ -344,17 +365,55 @@ class SqlSessionStore:
                         AuthSessionRow.revoked_at.is_(None),
                         AuthSessionRow.refresh_jti_hash == expected_refresh_jti_hash,
                     )
-                    .values(refresh_jti_hash=new_refresh_jti_hash, expires_at=expires_at)
+                    .values(
+                        refresh_jti_hash=new_refresh_jti_hash,
+                        expires_at=expires_at,
+                        last_seen_at=datetime.now(UTC).replace(tzinfo=None),
+                    )
                 ),
             )
             session.commit()
             return result.rowcount == 1
+
+    def touch(
+        self,
+        family_id: str,
+        *,
+        last_seen_at: datetime,
+        min_interval_seconds: int = 300,
+    ) -> None:
+        """Conditional activity stamp — a single UPDATE that only fires
+        when the stored stamp is NULL or older than the interval, so a
+        busy caller does not write on every request. Revoked families are
+        never touched; `ip`/`user_agent` stay as first observed."""
+        stamp = (ensure_aware(last_seen_at) or last_seen_at).astimezone(UTC)
+        stamp = stamp.replace(tzinfo=None)
+        cutoff = stamp - timedelta(seconds=min_interval_seconds)
+        with self._factory() as session:
+            session.execute(
+                update(AuthSessionRow)
+                .where(
+                    AuthSessionRow.id == family_id,
+                    AuthSessionRow.revoked_at.is_(None),
+                    or_(
+                        AuthSessionRow.last_seen_at.is_(None),
+                        AuthSessionRow.last_seen_at < cutoff,
+                    ),
+                )
+                .values(last_seen_at=stamp)
+            )
+            session.commit()
 
     def revoke(self, family_id: str) -> None:
         with self._factory() as session:
             row = session.get(AuthSessionRow, family_id)
             if row is not None and row.revoked_at is None:
                 row.revoked_at = datetime.now(UTC)
+                # Retention (§5): device facts live for the session's
+                # lifetime only — revoke drops IP/UA, keeping the time
+                # stamps on the revoked-family record.
+                row.ip = None
+                row.user_agent = None
                 session.commit()
 
     def revoke_all_for_user(self, user_id: str) -> int:
@@ -364,8 +423,11 @@ class SqlSessionStore:
                     AuthSessionRow.user_id == user_id, AuthSessionRow.revoked_at.is_(None)
                 )
             ).all()
+            now = datetime.now(UTC)
             for row in rows:
-                row.revoked_at = datetime.now(UTC)
+                row.revoked_at = now
+                row.ip = None
+                row.user_agent = None
             session.commit()
             return len(rows)
 

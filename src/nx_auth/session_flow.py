@@ -38,6 +38,8 @@ def issue_session(
     auth_mode: AuthMode,
     label: str,
     client_label: str | None = None,
+    ip: str | None = None,
+    user_agent: str | None = None,
     with_refresh: bool = True,
 ) -> tuple[str, str | None, str]:
     """Create one sign-in: an `auth_sessions` family row (unless the
@@ -48,6 +50,9 @@ def issue_session(
     is what the family row stores (contract §5). `client_label` is
     the device hint (typically derived from the request's `User-Agent`);
     when absent the flow label ("login", "register", …) is stored.
+    `ip`/`user_agent` are the device facts shown by `GET /me/sessions`;
+    the user agent is sanitized and capped here so no caller can persist
+    control characters or oversize a fixed-width column.
     """
     now = now_utc()
     family_id: str | None = None
@@ -60,6 +65,8 @@ def issue_session(
             expires_at=now + timedelta(seconds=kit.config.refresh_ttl_seconds),
             absolute_expires_at=now + timedelta(seconds=kit.config.refresh_absolute_seconds),
             client_label=client_label or label,
+            ip=ip[:45] if ip else None,
+            user_agent=device_hint(user_agent, max_length=512),
         )
         refresh_token = mint_token(
             kit.ring,

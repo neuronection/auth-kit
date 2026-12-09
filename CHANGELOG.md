@@ -5,6 +5,43 @@ All notable changes to **neuronection-auth-kit** are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Session device facts.** `SessionRecord` and `AuthSessionRow` gain
+  nullable `ip`, `user_agent` and `last_seen_at` (personal data; nullable
+  so pre-migration rows read NULL). `issue_session` accepts `ip`/
+  `user_agent`; the demo, register and login flows and the password-change
+  re-issue populate them. `GET /api/v1/me/sessions` now returns all three.
+  `ip`/`user_agent` are cleared on revoke, while the time stamps stay on
+  the revoked-family record. `last_seen_at` is seeded at issuance and
+  moves on verification at most once per ~5 minutes
+  (`SessionStore.touch`, a conditional UPDATE that writes only when
+  stale).
+- **`POST /api/v1/me/sessions/revoke-others`.** Revokes every family
+  except the caller's, keeps the current device live, does not bump
+  `users.token_version`, and audits `auth.session_revoke_others`.
+  Response: `{"revoked": n}` (health's semantics).
+- **Last-admin guard on self-deletion.** `DELETE /api/v1/me` refuses a
+  caller who is the instance's last admin with `403` and audits
+  `auth.account_delete` / `denied`; password confirmation and the cascade
+  are unchanged.
+
+### Compatibility
+
+- `SessionStore.create` gains optional `ip`/`user_agent` keyword
+  arguments and `SessionStore.touch` is new. Custom (non-
+  `SqlSessionStore`) implementations must accept them; products bump the
+  kit pin in the same wave as their migration.
+
+### Migration (products)
+
+- Add the three nullable columns to the product's `auth_sessions` table
+  (study/career run their own Alembic; `create_all` never alters) and
+  register them in the lifecycle inventory as personal data with the
+  session-lifetime retention rule.
+
 ## [0.7.0] - 2026-11-20
 
 ### Added

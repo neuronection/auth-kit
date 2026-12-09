@@ -147,8 +147,10 @@ reference extractor).
 | `auth.refresh` | replay of rotated token | family id | `reuse-denied` |
 | `auth.logout` / `auth.logout_all` | sign-out flows | user id | — |
 | `auth.session_revoke` | `DELETE /me/sessions/{id}` | family id | — |
+| `auth.session_revoke_others` | `POST /me/sessions/revoke-others` | user id | — |
 | `auth.password_change` | `PATCH /me/password` | user id | — |
 | `auth.account_delete` | `DELETE /me` | user id | — |
+| `auth.account_delete` | `DELETE /me` refused because the caller is the last admin | user id | `denied` |
 | `auth.demo_login` | demo sign-in (denied on non-demo) | demo user id | `denied` |
 | `auth.desktop_exchange` | DIM boot exchange | owner id | — |
 | `admin.user_update` | role/status change | target user id | — |
