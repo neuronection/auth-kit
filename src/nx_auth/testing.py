@@ -31,6 +31,7 @@ from nx_auth.sqlalchemy_stores import (
     SqlUserStore,
     create_all,
 )
+from nx_auth.stepup import StepUpMode, StepUpVerifier
 from nx_auth.tokens import ALGORITHM
 
 CONTRACT_CASES: tuple[str, ...] = (
@@ -261,10 +262,18 @@ def make_test_app(
     shell_exempt_prefixes: tuple[str, ...] = (),
     lockout_threshold: int = 5,
     rate_per_minute: int = 1000,
+    step_up_mode: StepUpMode | None = "delta",
+    step_up: StepUpVerifier | None = None,
 ) -> FastAPI:
     """Batteries-included app: in-memory SQLite, reference stores, audit
     sink, and `install()` applied. `auth_mode=None` simulates a fresh
-    DB with no `instance_settings` row (fail-closed ⇒ authenticated)."""
+    DB with no `instance_settings` row (fail-closed ⇒ authenticated).
+
+    `step_up_mode` defaults to the explicit product-local `"delta"` for
+    the kit's own tests; pass `"mechanism"` together with a verifier to
+    exercise enforcement, or `None` to prove install() refuses the
+    unconfigured path.
+    """
     engine = create_engine(
         "sqlite://",
         connect_args={"check_same_thread": False},
@@ -298,6 +307,8 @@ def make_test_app(
         profiles=SqlProfileStore(factory),
         instance=instance,
         audit=SqlAuditSink(factory),
+        step_up_mode=step_up_mode,
+        step_up=step_up,
         shell_secret=shell_secret,
         shell_exempt_prefixes=shell_exempt_prefixes,
     )

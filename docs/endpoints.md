@@ -47,12 +47,15 @@ the store change: an audit-write failure rolls the mutation back (500).
 The last-admin guard locks and counts admin rows inside that
 transaction, so concurrent demotions cannot remove the final admin.
 
-When a product installs a `StepUpVerifier` (`install(..., step_up=…)`),
-`PATCH /users/{id}`, `reset-password` and `force-logout` require a fresh
-proof for the matching `StepUpAction` and answer **403**
-`{"code": "step_up_required", "action": "…"}` otherwise. Without a
-verifier the kit keeps the product-local delta and does not fake a
-mechanism ([security.md](security.md#step-up)).
+`install()` requires an explicit step-up mode. With
+`step_up_mode="mechanism"` (and a `StepUpVerifier`), `PATCH /users/{id}`,
+`reset-password` and `force-logout` require a fresh proof for the
+matching `StepUpAction` and answer **403**
+`{"code": "step_up_required", "action": "…"}` otherwise. Deactivation
+selects `force_logout`; a payload that also changes the admin grant
+requires both actions. `step_up_mode="delta"` is the explicit
+product-local exception; an unconfigured install fails boot
+([security.md](security.md#step-up)).
 
 ### Instance transitions
 

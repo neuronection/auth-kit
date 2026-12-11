@@ -138,16 +138,23 @@ closed `StepUpAction` vocabulary (`role_change`, `grant_admin`, `export`,
 product-local because only the product knows which factors its accounts
 enrolled (local password, TOTP/recovery, WebAuthn, federated assertion).
 
-- Pass a `StepUpVerifier` to `install(..., step_up=…)`; the kit's
-  user-admin role/activation, reset-password and force-logout endpoints
-  then refuse a missing proof with **403**
-  `{"code": "step_up_required", "action": "…"}` and audit the outcome
-  (`auth.step_up`, `ok`/`denied`).
+- `install()` **requires** an explicit `step_up_mode`:
+  - `"mechanism"` requires a `StepUpVerifier`; the kit's user-admin
+    role/activation, reset-password and force-logout endpoints refuse a
+    missing proof with **403**
+    `{"code": "step_up_required", "action": "…"}` and audit the outcome
+    (`auth.step_up`, `ok`/`denied`). Deactivation selects
+    `force_logout` (a payload that also changes the admin grant needs
+    both proofs).
+  - `"delta"` is the explicit, recorded product-local exception (no
+    verifier; the product records its dated ADR-0082 delta).
+  - A missing mode, `mechanism` without a verifier, or `delta` with a
+    verifier fails install/boot rather than silently skipping the check.
 - Products can gate their own routes with
   `Depends(require_step_up(StepUpAction.EXPORT))`.
-- With **no** verifier the kit keeps the pre-88b behavior (a recorded
-  product-local delta) — it never pretends a proof was checked. A
-  verifier that raises fails closed.
+- Instance transitions use password re-verification as their step-up
+  mechanism (the `open → authenticated` owner-credential case is the
+  documented §4.5 exception where the password is being set).
 
 ## Audit
 
@@ -162,8 +169,20 @@ calls `TransactionalAuditSink.record_in_session(session, event)` before
 commit. `SqlUserStore`/`SqlAuditSink` implement both, so the role/status
 change, reset-password and force-logout either commit with their audit
 row or roll back together (injected-failure tests prove it). A custom
-store without the transactional method is refused with 500 rather than
-falling back to a separate best-effort commit.
+store must implement the documented `apply_user_mutation` contract (see
+[integration.md](integration.md#stores-consumer-owned-schema)); a store
+without it is refused with 500 rather than falling back to a separate
+best-effort commit. `NullAuditSink.record_in_session` raises
+`AuditUnavailableError`, so audit-disabled installs cannot silently
+succeed for required admin mutations.
+
+The last-admin guard locks the admin rows, applies the proposed change,
+then counts **active** admins (`is_admin AND is_active`) in the same
+transaction. PostgreSQL uses ordered `SELECT … FOR UPDATE`; SQLite, where
+that is a no-op, takes `BEGIN IMMEDIATE` so separate processes sharing
+the database serialize the read-count-write. Audit rows may carry
+bounded non-secret `details` (capped by `bounded_details`); never put
+credentials, tokens or hashes there.
 
 ### Kit action vocabulary
 

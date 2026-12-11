@@ -332,19 +332,34 @@ def update_user(
         raise HTTPException(
             status_code=403, detail="Admins cannot demote or deactivate themselves"
         )
-    _require_step_up(
-        request,
-        principal,
-        StepUpAction.GRANT_ADMIN if body.is_admin is True else StepUpAction.ROLE_CHANGE,
-    )
+    # Deactivation is its own sensitive action (sessions are killed), not
+    # just a role change; a payload that also changes admin grants needs
+    # both proofs.
+    step_up_actions: list[StepUpAction] = []
+    if body.is_admin is True:
+        step_up_actions.append(StepUpAction.GRANT_ADMIN)
+    elif body.is_admin is False:
+        step_up_actions.append(StepUpAction.ROLE_CHANGE)
+    if body.is_active is False:
+        step_up_actions.append(StepUpAction.FORCE_LOGOUT)
+    elif body.is_active is True and body.is_admin is None:
+        step_up_actions.append(StepUpAction.ROLE_CHANGE)
+    for action in step_up_actions or [StepUpAction.ROLE_CHANGE]:
+        _require_step_up(request, principal, action)
+    details: dict[str, str] = {}
+    if body.is_admin is not None:
+        details["is_admin"] = "true" if body.is_admin else "false"
+    if body.is_active is not None:
+        details["is_active"] = "true" if body.is_active else "false"
     users = _transactional_users(kit)
     try:
         updated = users.apply_user_mutation(
             user_id,
             is_active=body.is_active,
             is_admin=body.is_admin,
-            # Lock + count admins inside the same transaction; a
-            # separate count-then-write leaves a mutual-demotion race.
+            # Lock the admin rows and compute the post-mutation active
+            # count inside the same transaction; a separate
+            # count-then-write leaves a mutual-demotion race.
             guard_last_admin=True,
             audit=kit.audit,
             audit_event=AuditEvent(
@@ -352,6 +367,7 @@ def update_user(
                 action="admin.user_update",
                 resource=user_id,
                 outcome="ok",
+                details=details,
             ),
         )
     except LastAdminError as error:
@@ -434,6 +450,12 @@ def update_instance(
     in the body (the §4.5 "explicit confirmation"), is refused while
     other user rows exist, and revokes every session. Server entrypoints
     never run `open` (§4.4).
+
+    Step-up for this sensitive action **is the password re-verification
+    above** (`_verify_password`, sharing login's lockout and rate
+    guard); the `open → authenticated` owner-credential exception is the
+    documented §4.5 case where the password is being set. No separate
+    `StepUpAction` is required for the instance transition.
     """
     kit = _kit(request)
     state = kit.state

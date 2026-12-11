@@ -23,6 +23,7 @@ from nx_auth.keys import KeyRing
 from nx_auth.principal import Principal
 from nx_auth.stepup import (
     StepUpAction,
+    StepUpMode,
     StepUpVerifier,
     enforce_step_up,
     require_step_up,
@@ -43,6 +44,7 @@ __all__ = [
     "KeyRing",
     "Principal",
     "StepUpAction",
+    "StepUpMode",
     "StepUpVerifier",
     "TokenError",
     "TokenKind",

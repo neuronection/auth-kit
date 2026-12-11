@@ -174,9 +174,32 @@ The kit's admin mutation endpoints require the transactional pair: a
 `TransactionalUserStore` (`SqlUserStore`) and a
 `TransactionalAuditSink` (`SqlAuditSink`). A store without
 `apply_user_mutation` is refused with 500 instead of falling back to a
-separate best-effort audit commit. Pass an optional `step_up=` verifier
-to `install()` to turn the role/reset/force-logout actions into a hard
-gate (see [security.md](security.md#step-up)).
+separate best-effort audit commit. Custom stores adopt the same contract
+in one transaction; `tests/test_admin_store_compat.py` is the
+representative integration test:
+
+```python
+def apply_user_mutation(
+    self, user_id, *, is_active=None, is_admin=None, password_hash=None,
+    clear_lockout=False, bump_token_version=False, guard_last_admin=False,
+    audit=None, audit_event=None,
+) -> UserRecord | None:
+    # open ONE session/transaction and:
+    # 1. if guard_last_admin: lock the admin rows (SQLite: BEGIN IMMEDIATE
+    #    first; PostgreSQL: SELECT ... FOR UPDATE ordered by id)
+    # 2. apply the user changes + the effective `ver` bump
+    # 3. if the target was an active admin: count active admins
+    #    (is_admin AND is_active) AFTER the change; zero => LastAdminError
+    # 4. if audit: audit.record_in_session(session, audit_event)  # no commit
+    # 5. commit; on any exception roll back and re-raise
+```
+
+`install()` also requires `step_up_mode="mechanism"` (with a
+`StepUpVerifier`) or `"delta"` (the explicit product-local exception);
+an unconfigured install fails boot (see
+[security.md](security.md#step-up)). The additive nullable
+`audit_events.details` JSON column needs a product migration; it carries
+only bounded non-secret display metadata.
 
 ## First boot
 

@@ -20,7 +20,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from enum import StrEnum
-from typing import TYPE_CHECKING, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Literal, Protocol, runtime_checkable
 
 from fastapi import Depends, HTTPException, Request
 
@@ -29,6 +29,10 @@ from nx_auth.principal import Principal
 
 if TYPE_CHECKING:
     from nx_auth.install import AuthKit
+
+#: `mechanism` enforces a `StepUpVerifier`; `delta` is the explicit,
+#: documented product-local exception (no verifier installed).
+StepUpMode = Literal["mechanism", "delta"]
 
 
 class StepUpAction(StrEnum):
@@ -71,15 +75,21 @@ def _denied(action: StepUpAction) -> HTTPException:
 def enforce_step_up(
     kit: AuthKit, request: Request, principal: Principal, action: StepUpAction
 ) -> None:
-    """Enforce the installed verifier, or no-op when none is installed.
+    """Enforce the configured step-up mode for a sensitive action.
 
-    Proof and refusal are audited (`auth.step_up`, outcome `ok`/`denied`).
-    The audit write is fail-closed: a broken required audit lane must not
-    silently authorize a sensitive mutation.
+    `step_up_mode="delta"` is the explicit product-local exception and
+    performs no check (the product must record its dated delta).
+    `step_up_mode="mechanism"` requires a verifier; a missing verifier is
+    a configuration error, never a silent allow. Proof and refusal are
+    audited (`auth.step_up`, outcome `ok`/`denied`); the audit write is
+    fail-closed, so a broken required audit lane cannot silently
+    authorize a sensitive mutation.
     """
-    verifier = kit.step_up
-    if verifier is None:
+    if kit.step_up_mode == "delta":
         return
+    verifier = kit.step_up
+    if verifier is None:  # pragma: no cover - install() refuses this
+        raise RuntimeError("step_up_mode='mechanism' requires a StepUpVerifier")
     try:
         allowed = verifier.verify(request=request, principal=principal, action=action)
     except Exception:
@@ -121,6 +131,7 @@ def require_step_up(action: StepUpAction) -> Callable[..., Principal]:
 
 __all__ = [
     "StepUpAction",
+    "StepUpMode",
     "StepUpVerifier",
     "enforce_step_up",
     "require_step_up",

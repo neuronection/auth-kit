@@ -22,7 +22,7 @@ from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
 
-from nx_auth.audit import AuditEvent, AuditSink
+from nx_auth.audit import AuditEvent, AuditSink, bounded_details
 from nx_auth.lockout import ensure_aware
 from nx_auth.protocols import (
     EmailAlreadyExists,
@@ -120,6 +120,8 @@ class AuditEventRow(Base):
     resource: Mapped[str] = mapped_column(String(500), default="", server_default="")
     tenant_id: Mapped[str | None] = mapped_column(_UUID, nullable=True, index=True)
     outcome: Mapped[str] = mapped_column(String(50))
+    # Additive, nullable display metadata (role/is_active); never secrets.
+    details: Mapped[dict[str, Any] | None] = mapped_column(JSON_TYPE, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, index=True)
 
 
@@ -303,19 +305,31 @@ class SqlUserStore:
     ) -> UserRecord | None:
         """Apply a user-state change and its audit row in one transaction.
 
-        `guard_last_admin` locks and counts the admin rows in the same
-        transaction before a demotion/deactivation, so the guard cannot be
-        raced by a separate `count_admins`/`set_admin` pair. The audit row
-        is inserted through `audit.record_in_session` before commit; if
-        either the guard or the audit write fails, nothing is committed.
+        `guard_last_admin` locks the admin rows, applies the proposed
+        change, then counts the **active** admins (`is_admin AND
+        is_active`) inside the same transaction, so:
+        - an inactive admin never counts as the last remaining admin;
+        - two concurrent mutual demotions cannot both succeed.
+
+        On SQLite `SELECT ... FOR UPDATE` is a no-op, so `BEGIN IMMEDIATE`
+        takes the database write lock before the read-count-write. That
+        serializes separate processes sharing the database (the
+        in-process lock only covers one process). PostgreSQL uses the row
+        locks. The audit row is inserted through
+        `audit.record_in_session` before commit; if the guard or the
+        audit write fails, nothing is committed.
         """
         with self._admin_lock, self._factory() as session:
             try:
+                if guard_last_admin and session.get_bind().dialect.name == "sqlite":
+                    # Acquire SQLite's write lock before reading the admin
+                    # set; a second process blocks here instead of both
+                    # observing "two admins" and demoting one each.
+                    session.connection().exec_driver_sql("BEGIN IMMEDIATE")
                 admin_rows: list[UserRow] = []
                 if guard_last_admin:
                     # Ordered locks keep concurrent mutual demotions from
-                    # deadlocking on PostgreSQL; ignored on SQLite, where
-                    # `_admin_lock` serializes the same in-process path.
+                    # deadlocking on PostgreSQL.
                     admin_rows = list(
                         session.scalars(
                             select(UserRow)
@@ -329,12 +343,7 @@ class SqlUserStore:
                 )
                 if row is None:
                     return None
-                loses_admin = row.is_admin and (
-                    (is_admin is not None and not is_admin)
-                    or (is_active is not None and not is_active)
-                )
-                if guard_last_admin and loses_admin and len(admin_rows) <= 1:
-                    raise LastAdminError("Cannot remove the last admin")
+                was_active_admin = row.is_admin and row.is_active
 
                 changed = False
                 if is_active is not None and is_active != row.is_active:
@@ -351,6 +360,14 @@ class SqlUserStore:
                     row.locked_until = None
                 if bump_token_version or changed:
                     row.token_version += 1
+
+                if guard_last_admin and was_active_admin:
+                    active_admins = sum(
+                        1 for admin in admin_rows if admin.is_admin and admin.is_active
+                    )
+                    if active_admins == 0:
+                        raise LastAdminError("Cannot remove the last active admin")
+
                 if audit is not None:
                     if audit_event is None:
                         raise ValueError("audit_event is required when audit is provided")
@@ -591,6 +608,7 @@ def _event_row(event: AuditEvent) -> AuditEventRow:
         resource=event.resource,
         tenant_id=event.tenant_id,
         outcome=event.outcome,
+        details=bounded_details(event.details),
         created_at=event.timestamp(),
     )
 
