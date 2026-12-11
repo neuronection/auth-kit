@@ -27,6 +27,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   caller who is the instance's last admin with `403` and audits
   `auth.account_delete` / `denied`; password confirmation and the cascade
   are unchanged.
+- **Transactional user-admin audit (plan 88b).** Role/activation changes,
+  admin password reset and force-logout now apply the user-store change,
+  the `ver` bump and the required audit row in **one transaction**.
+  `TransactionalUserStore.apply_user_mutation` /
+  `TransactionalAuditSink.record_in_session` are the seam; the shipped
+  `SqlUserStore`/`SqlAuditSink` implement both. An audit-write failure
+  rolls the mutation back (500) instead of leaving an applied change with
+  no audit row. A custom store without the transactional method is
+  refused rather than falling back to a separate best-effort commit.
+- **Race-safe last-admin guard.** The guard locks and counts admin rows
+  inside the same transaction (`SELECT … FOR UPDATE` where the dialect
+  supports it, plus an in-process lock for the reference SQLite store),
+  so two concurrent mutual demotions cannot remove the final admin.
+  Covered by a threaded mutual-demotion test.
+- **Step-up seam (`nx_auth.stepup`).** Closed `StepUpAction` vocabulary
+  (`role_change`, `grant_admin`, `export`, `break_glass`, `mfa_change`,
+  `tenant_switch`, `bulk`, `reset_credential`, `force_logout`, `delete`)
+  with a product-supplied `StepUpVerifier` and a
+  `require_step_up(action)` dependency. When a verifier is installed,
+  the kit's role/reset/force-logout endpoints require a fresh proof
+  (`403 step_up_required {code, action}`) and audit the outcome. Without
+  one the pre-existing product-local behavior stays, explicitly not
+  faked.
 
 ### Compatibility
 

@@ -21,6 +21,7 @@ from nx_auth.shell import ShellSecretMiddleware
 
 if TYPE_CHECKING:
     from nx_auth.protocols import InstanceStore, SessionStore, UserStore
+    from nx_auth.stepup import StepUpVerifier
 
 
 @dataclass
@@ -35,6 +36,7 @@ class AuthKit:
     instance: InstanceStore
     profiles: ProfileStore | None = None
     audit: AuditSink = field(default_factory=NullAuditSink)
+    step_up: StepUpVerifier | None = None
     shell_secret: str | None = None
     owner_email: str = "owner@local"
     ip_limiter: RateLimiter = field(default_factory=RateLimiter)
@@ -85,6 +87,7 @@ def install(
     instance: InstanceStore,
     profiles: ProfileStore | None = None,
     audit: AuditSink | None = None,
+    step_up: StepUpVerifier | None = None,
     shell_secret: str | None = None,
     shell_exempt_prefixes: tuple[str, ...] = (),
     owner_email: str = "owner@local",
@@ -115,6 +118,7 @@ def install(
         instance=instance,
         profiles=profiles,
         audit=audit if audit is not None else NullAuditSink(),
+        step_up=step_up,
         shell_secret=shell_secret,
         owner_email=owner_email,
         ip_limiter=RateLimiter(per_minute=config.auth_rate_per_minute),

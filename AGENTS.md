@@ -73,7 +73,9 @@ src/nx_auth/
 ├── audit.py            AuditEvent / AuditSink
 ├── tenants.py          interface only: hidden-404, require_tenant, RoleChecker
 ├── principal.py        Principal (the only thing endpoints trust)
-├── user_admin.py       /api/v1/me/* + /api/v1/admin/* (user management, §12)
+├── stepup.py           closed StepUpAction set + verifier seam/dependency
+├── user_admin.py       /api/v1/me/* + /api/v1/admin/* (user management, §12,
+│                       transactional audit, step-up gate)
 ├── atrest.py           DATA_KEY cipher: rotation ring, _kid, context binding
 ├── opaque.py           opaque credential core: mint/parse/verify, brand +
 │                       lookup prefix, sha256 at rest, constant-time compare

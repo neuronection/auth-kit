@@ -22,6 +22,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
+from nx_auth.audit import AuditEvent
 from nx_auth.cookies import clear_session_cookies, set_session_cookies
 from nx_auth.deps import (
     auth_rate_guard,
@@ -43,8 +44,14 @@ from nx_auth.passwords import (
     verify_password_or_dummy,
 )
 from nx_auth.principal import Principal
-from nx_auth.protocols import SessionRecord, UserRecord
+from nx_auth.protocols import (
+    LastAdminError,
+    SessionRecord,
+    TransactionalUserStore,
+    UserRecord,
+)
 from nx_auth.session_flow import device_hint, issue_session
+from nx_auth.stepup import StepUpAction, enforce_step_up
 
 if TYPE_CHECKING:
     from nx_auth.install import AuthKit
@@ -143,6 +150,27 @@ def _new_password(kit: AuthKit, password: str) -> str:
     except PasswordPolicyError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
     return hash_password(password)
+
+
+def _transactional_users(kit: AuthKit) -> TransactionalUserStore:
+    """The store must apply admin mutations atomically with their audit row.
+
+    The reference `SqlUserStore` does; a product store that does not is
+    refused rather than silently falling back to a separate best-effort
+    audit commit (plan 88b: role/activation is never best-effort).
+    """
+    if not isinstance(kit.users, TransactionalUserStore):
+        raise HTTPException(
+            status_code=500,
+            detail="user store does not support transactional admin mutations",
+        )
+    return kit.users
+
+
+def _require_step_up(
+    request: Request, principal: Principal, action: StepUpAction
+) -> None:
+    enforce_step_up(_kit(request), request, principal, action)
 
 
 # ---------------------------------------------------------------------------
@@ -304,24 +332,31 @@ def update_user(
         raise HTTPException(
             status_code=403, detail="Admins cannot demote or deactivate themselves"
         )
-    loses_admin = (body.is_admin is False and target.is_admin) or (
-        body.is_active is False and target.is_admin
+    _require_step_up(
+        request,
+        principal,
+        StepUpAction.GRANT_ADMIN if body.is_admin is True else StepUpAction.ROLE_CHANGE,
     )
-    if loses_admin and kit.users.count_admins() <= 1:
+    users = _transactional_users(kit)
+    try:
+        updated = users.apply_user_mutation(
+            user_id,
+            is_active=body.is_active,
+            is_admin=body.is_admin,
+            # Lock + count admins inside the same transaction; a
+            # separate count-then-write leaves a mutual-demotion race.
+            guard_last_admin=True,
+            audit=kit.audit,
+            audit_event=AuditEvent(
+                actor=principal.user_id,
+                action="admin.user_update",
+                resource=user_id,
+                outcome="ok",
+            ),
+        )
+    except LastAdminError as error:
         # §12 guard rail: the instance never loses its last admin.
-        raise HTTPException(status_code=403, detail="Cannot remove the last admin")
-    changed = False
-    if body.is_active is not None and body.is_active != target.is_active:
-        kit.users.set_active(user_id, body.is_active)
-        changed = True
-    if body.is_admin is not None and body.is_admin != target.is_admin:
-        kit.users.set_admin(user_id, body.is_admin)
-        changed = True
-    if changed:
-        # Effective change ⇒ global sign-out of the target (§12 `ver`).
-        kit.users.bump_token_version(user_id)
-    kit.record(actor=principal.user_id, action="admin.user_update", resource=user_id)
-    updated = kit.users.get(user_id)
+        raise HTTPException(status_code=403, detail="Cannot remove the last admin") from error
     if updated is None:  # pragma: no cover - defensive
         raise HTTPException(status_code=404, detail="Not found")
     return _admin_user(updated, kit.users.activity_counts().get(user_id, 0))
@@ -337,11 +372,24 @@ def reset_user_password(
     kit = _kit(request)
     if kit.users.get(user_id) is None:
         raise HTTPException(status_code=404, detail="Not found")
+    _require_step_up(request, principal, StepUpAction.RESET_CREDENTIAL)
     new_hash = _new_password(kit, body.new_password)
-    kit.users.set_password(user_id, new_hash)
-    kit.users.set_login_failures(user_id, 0, None)  # clear lockout (§7)
-    kit.users.bump_token_version(user_id)
-    kit.record(actor=principal.user_id, action="admin.password_reset", resource=user_id)
+    users = _transactional_users(kit)
+    updated = users.apply_user_mutation(
+        user_id,
+        password_hash=new_hash,
+        clear_lockout=True,  # §7: a reset also clears the lockout
+        bump_token_version=True,
+        audit=kit.audit,
+        audit_event=AuditEvent(
+            actor=principal.user_id,
+            action="admin.password_reset",
+            resource=user_id,
+            outcome="ok",
+        ),
+    )
+    if updated is None:  # pragma: no cover - deleted between reads
+        raise HTTPException(status_code=404, detail="Not found")
     return Response(status_code=204)
 
 
@@ -352,8 +400,21 @@ def force_logout_user(
     kit = _kit(request)
     if kit.users.get(user_id) is None:
         raise HTTPException(status_code=404, detail="Not found")
-    kit.users.bump_token_version(user_id)
-    kit.record(actor=principal.user_id, action="admin.force_logout", resource=user_id)
+    _require_step_up(request, principal, StepUpAction.FORCE_LOGOUT)
+    users = _transactional_users(kit)
+    updated = users.apply_user_mutation(
+        user_id,
+        bump_token_version=True,
+        audit=kit.audit,
+        audit_event=AuditEvent(
+            actor=principal.user_id,
+            action="admin.force_logout",
+            resource=user_id,
+            outcome="ok",
+        ),
+    )
+    if updated is None:  # pragma: no cover - deleted between reads
+        raise HTTPException(status_code=404, detail="Not found")
     return Response(status_code=204)
 
 

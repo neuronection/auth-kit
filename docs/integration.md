@@ -150,9 +150,11 @@ Implement the protocols in `nx_auth.protocols` against your own models:
 | Protocol | Core operations |
 |---|---|
 | `UserStore` | `get`, `get_by_email`, `count`, `create`, `set_login_failures`, `reset_login_failures`, `bump_token_version`, `set_password`, `list`, plus the §12 surface (`set_active`, `set_admin`, `count_admins`, `delete`, `activity_counts`, `list_for_user`) |
+| `TransactionalUserStore` | `apply_user_mutation(...)` — one transaction for the role/activation/reset/force-logout change, the optional `ver` bump, the last-admin guard and the audit row; returns `None` for a missing user and raises `LastAdminError` on the guard |
 | `SessionStore` | `create`, `get_by_refresh_hash`, `rotate`, `revoke`, `revoke_all_for_user`, `list_for_user`, `touch` |
 | `ProfileStore` | `ensure_default` / `count_for` (Default-profile auto-provisioning, §6) |
 | `InstanceStore` | `get`, `set` (the `instance_settings` rows) |
+| `AuditSink` / `TransactionalAuditSink` | `record(event)` (best-effort) and `record_in_session(session, event)` (required admin audit in the caller's transaction) |
 
 Records: `UserRecord(id, email, password_hash, full_name, is_active,
 is_admin, failed_login_attempts, locked_until, token_version,
@@ -167,6 +169,14 @@ cleared on revoke.
 `create_all(engine)`; products typically copy the mapping and add
 migrations. Kit ORM classes must not be added to a product's
 `DeclarativeBase` metadata (registry isolation).
+
+The kit's admin mutation endpoints require the transactional pair: a
+`TransactionalUserStore` (`SqlUserStore`) and a
+`TransactionalAuditSink` (`SqlAuditSink`). A store without
+`apply_user_mutation` is refused with 500 instead of falling back to a
+separate best-effort audit commit. Pass an optional `step_up=` verifier
+to `install()` to turn the role/reset/force-logout actions into a hard
+gate (see [security.md](security.md#step-up)).
 
 ## First boot
 
