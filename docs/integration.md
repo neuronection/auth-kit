@@ -150,9 +150,11 @@ Implement the protocols in `nx_auth.protocols` against your own models:
 | Protocol | Core operations |
 |---|---|
 | `UserStore` | `get`, `get_by_email`, `count`, `create`, `set_login_failures`, `reset_login_failures`, `bump_token_version`, `set_password`, `list`, plus the §12 surface (`set_active`, `set_admin`, `count_admins`, `delete`, `activity_counts`, `list_for_user`) |
+| `TransactionalUserStore` | `apply_user_mutation(...)` — one transaction for the role/activation/reset/force-logout change, the optional `ver` bump, the last-admin guard and the audit row; returns `None` for a missing user and raises `LastAdminError` on the guard |
 | `SessionStore` | `create`, `get_by_refresh_hash`, `rotate`, `revoke`, `revoke_all_for_user`, `list_for_user`, `touch` |
 | `ProfileStore` | `ensure_default` / `count_for` (Default-profile auto-provisioning, §6) |
 | `InstanceStore` | `get`, `set` (the `instance_settings` rows) |
+| `AuditSink` / `TransactionalAuditSink` | `record(event)` (best-effort) and `record_in_session(session, event)` (required admin audit in the caller's transaction) |
 
 Records: `UserRecord(id, email, password_hash, full_name, is_active,
 is_admin, failed_login_attempts, locked_until, token_version,
@@ -167,6 +169,37 @@ cleared on revoke.
 `create_all(engine)`; products typically copy the mapping and add
 migrations. Kit ORM classes must not be added to a product's
 `DeclarativeBase` metadata (registry isolation).
+
+The kit's admin mutation endpoints require the transactional pair: a
+`TransactionalUserStore` (`SqlUserStore`) and a
+`TransactionalAuditSink` (`SqlAuditSink`). A store without
+`apply_user_mutation` is refused with 500 instead of falling back to a
+separate best-effort audit commit. Custom stores adopt the same contract
+in one transaction; `tests/test_admin_store_compat.py` is the
+representative integration test:
+
+```python
+def apply_user_mutation(
+    self, user_id, *, is_active=None, is_admin=None, password_hash=None,
+    clear_lockout=False, bump_token_version=False, guard_last_admin=False,
+    audit=None, audit_event=None,
+) -> UserRecord | None:
+    # open ONE session/transaction and:
+    # 1. if guard_last_admin: lock the admin rows (SQLite: BEGIN IMMEDIATE
+    #    first; PostgreSQL: SELECT ... FOR UPDATE ordered by id)
+    # 2. apply the user changes + the effective `ver` bump
+    # 3. if the target was an active admin: count active admins
+    #    (is_admin AND is_active) AFTER the change; zero => LastAdminError
+    # 4. if audit: audit.record_in_session(session, audit_event)  # no commit
+    # 5. commit; on any exception roll back and re-raise
+```
+
+`install()` also requires `step_up_mode="mechanism"` (with a
+`StepUpVerifier`) or `"delta"` (the explicit product-local exception);
+an unconfigured install fails boot (see
+[security.md](security.md#step-up)). The additive nullable
+`audit_events.details` JSON column needs a product migration; it carries
+only bounded non-secret display metadata.
 
 ## First boot
 

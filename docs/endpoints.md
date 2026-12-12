@@ -41,7 +41,21 @@ path-aware CSRF-exempt (stale-jar replacement).
 | `POST /users/{user_id}/force-logout` | revoke all of the target's families + `ver` bump |
 | `PATCH /instance` | instance-mode transition via `request_transition` — admin **and** password confirmation; guard-railed (see below) |
 
-Non-admins get **403** (case 7). All admin actions write audit rows.
+Non-admins get **403** (case 7). Role/activation, password-reset and
+force-logout write the required audit row **in the same transaction** as
+the store change: an audit-write failure rolls the mutation back (500).
+The last-admin guard locks and counts admin rows inside that
+transaction, so concurrent demotions cannot remove the final admin.
+
+`install()` requires an explicit step-up mode. With
+`step_up_mode="mechanism"` (and a `StepUpVerifier`), `PATCH /users/{id}`,
+`reset-password` and `force-logout` require a fresh proof for the
+matching `StepUpAction` and answer **403**
+`{"code": "step_up_required", "action": "…"}` otherwise. Deactivation
+selects `force_logout`; a payload that also changes the admin grant
+requires both actions. `step_up_mode="delta"` is the explicit
+product-local exception; an unconfigured install fails boot
+([security.md](security.md#step-up)).
 
 ### Instance transitions
 

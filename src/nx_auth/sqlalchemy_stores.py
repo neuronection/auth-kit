@@ -22,9 +22,15 @@ from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
 
-from nx_auth.audit import AuditEvent, AuditSink
+from nx_auth.audit import AuditEvent, AuditSink, bounded_details
 from nx_auth.lockout import ensure_aware
-from nx_auth.protocols import EmailAlreadyExists, SessionRecord, UserRecord
+from nx_auth.protocols import (
+    EmailAlreadyExists,
+    LastAdminError,
+    SessionRecord,
+    TransactionalAuditSink,
+    UserRecord,
+)
 
 JSON_TYPE = JSON().with_variant(JSONB(), "postgresql")
 # Native uuid on PostgreSQL, CHAR(32) hex elsewhere (contract §5:
@@ -114,6 +120,8 @@ class AuditEventRow(Base):
     resource: Mapped[str] = mapped_column(String(500), default="", server_default="")
     tenant_id: Mapped[str | None] = mapped_column(_UUID, nullable=True, index=True)
     outcome: Mapped[str] = mapped_column(String(50))
+    # Additive, nullable display metadata (role/is_active); never secrets.
+    details: Mapped[dict[str, Any] | None] = mapped_column(JSON_TYPE, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, index=True)
 
 
@@ -164,6 +172,12 @@ class SqlUserStore:
     def __init__(self, factory: sessionmaker[Session]) -> None:
         self._factory = factory
         self._create_lock = threading.Lock()
+        # In-process serialization for the last-admin guard: SQLite has no
+        # `SELECT ... FOR UPDATE`, and a single-process deployment is the
+        # reference store's target. `with_for_update()` still serializes
+        # admin mutations across processes on PostgreSQL; multi-process
+        # SQLite consumers add a DB advisory lock (same caveat as create()).
+        self._admin_lock = threading.Lock()
 
     def get(self, user_id: str) -> UserRecord | None:
         with self._factory() as session:
@@ -275,6 +289,95 @@ class SqlUserStore:
                 )
                 or 0
             )
+
+    def apply_user_mutation(
+        self,
+        user_id: str,
+        *,
+        is_active: bool | None = None,
+        is_admin: bool | None = None,
+        password_hash: str | None = None,
+        clear_lockout: bool = False,
+        bump_token_version: bool = False,
+        guard_last_admin: bool = False,
+        audit: TransactionalAuditSink | None = None,
+        audit_event: AuditEvent | None = None,
+    ) -> UserRecord | None:
+        """Apply a user-state change and its audit row in one transaction.
+
+        `guard_last_admin` locks the admin rows, applies the proposed
+        change, then counts the **active** admins (`is_admin AND
+        is_active`) inside the same transaction, so:
+        - an inactive admin never counts as the last remaining admin;
+        - two concurrent mutual demotions cannot both succeed.
+
+        On SQLite `SELECT ... FOR UPDATE` is a no-op, so `BEGIN IMMEDIATE`
+        takes the database write lock before the read-count-write. That
+        serializes separate processes sharing the database (the
+        in-process lock only covers one process). PostgreSQL uses the row
+        locks. The audit row is inserted through
+        `audit.record_in_session` before commit; if the guard or the
+        audit write fails, nothing is committed.
+        """
+        with self._admin_lock, self._factory() as session:
+            try:
+                if guard_last_admin and session.get_bind().dialect.name == "sqlite":
+                    # Acquire SQLite's write lock before reading the admin
+                    # set; a second process blocks here instead of both
+                    # observing "two admins" and demoting one each.
+                    session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+                admin_rows: list[UserRow] = []
+                if guard_last_admin:
+                    # Ordered locks keep concurrent mutual demotions from
+                    # deadlocking on PostgreSQL.
+                    admin_rows = list(
+                        session.scalars(
+                            select(UserRow)
+                            .where(UserRow.is_admin.is_(True))
+                            .order_by(UserRow.id)
+                            .with_for_update()
+                        ).all()
+                    )
+                row = session.scalar(
+                    select(UserRow).where(UserRow.id == user_id).with_for_update()
+                )
+                if row is None:
+                    return None
+                was_active_admin = row.is_admin and row.is_active
+
+                changed = False
+                if is_active is not None and is_active != row.is_active:
+                    row.is_active = is_active
+                    changed = True
+                if is_admin is not None and is_admin != row.is_admin:
+                    row.is_admin = is_admin
+                    changed = True
+                if password_hash is not None:
+                    row.password_hash = password_hash
+                    changed = True
+                if clear_lockout:
+                    row.failed_login_attempts = 0
+                    row.locked_until = None
+                if bump_token_version or changed:
+                    row.token_version += 1
+
+                if guard_last_admin and was_active_admin:
+                    active_admins = sum(
+                        1 for admin in admin_rows if admin.is_admin and admin.is_active
+                    )
+                    if active_admins == 0:
+                        raise LastAdminError("Cannot remove the last active admin")
+
+                if audit is not None:
+                    if audit_event is None:
+                        raise ValueError("audit_event is required when audit is provided")
+                    audit.record_in_session(session, audit_event)
+                session.commit()
+                session.refresh(row)
+                return _user_record(row)
+            except Exception:
+                session.rollback()
+                raise
 
     def delete(self, user_id: str) -> None:
         # Explicit cascade in the same transaction (contract §12:
@@ -498,19 +601,30 @@ class SqlInstanceStore:
             session.commit()
 
 
+def _event_row(event: AuditEvent) -> AuditEventRow:
+    return AuditEventRow(
+        actor=str(event.actor),
+        action=event.action,
+        resource=event.resource,
+        tenant_id=event.tenant_id,
+        outcome=event.outcome,
+        details=bounded_details(event.details),
+        created_at=event.timestamp(),
+    )
+
+
 class SqlAuditSink(AuditSink):
     def __init__(self, factory: sessionmaker[Session]) -> None:
         self._factory = factory
 
     def record(self, event: AuditEvent) -> None:
-        row = AuditEventRow(
-            actor=str(event.actor),
-            action=event.action,
-            resource=event.resource,
-            tenant_id=event.tenant_id,
-            outcome=event.outcome,
-            created_at=event.timestamp(),
-        )
+        # Deliberately independent of `record_in_session` so subclasses
+        # that override the transactional path do not change best-effort
+        # call sites (step-up notes, auth flows).
         with self._factory() as session:
-            session.add(row)
+            session.add(_event_row(event))
             session.commit()
+
+    def record_in_session(self, session: Any, event: AuditEvent) -> None:
+        """Insert the row on the caller's transaction (no commit)."""
+        session.add(_event_row(event))

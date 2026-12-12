@@ -27,6 +27,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   caller who is the instance's last admin with `403` and audits
   `auth.account_delete` / `denied`; password confirmation and the cascade
   are unchanged.
+- **Transactional user-admin audit (plan 88b).** Role/activation changes,
+  admin password reset and force-logout now apply the user-store change,
+  the `ver` bump and the required audit row in **one transaction**.
+  `TransactionalUserStore.apply_user_mutation` /
+  `TransactionalAuditSink.record_in_session` are the seam; the shipped
+  `SqlUserStore`/`SqlAuditSink` implement both. An audit-write failure
+  rolls the mutation back (500) instead of leaving an applied change with
+  no audit row. Custom stores/sinks adopt the documented contract (see
+  `docs/integration.md`; representative custom-store integration test) —
+  a store without `apply_user_mutation` is refused rather than falling
+  back to a separate best-effort commit.
+- **Race-safe last-admin guard.** The guard locks admin rows, applies
+  the proposed change, then counts **active** admins (`is_admin AND
+  is_active`) in the same transaction. An inactive admin no longer counts
+  as the last-admin safety net. PostgreSQL uses ordered
+  `SELECT … FOR UPDATE`; SQLite takes a `BEGIN IMMEDIATE` write lock so
+  separate **processes** sharing the DB serialize instead of both
+  observing “two admins”. Covered by threaded and two-process
+  mutual-demotion tests.
+- **Required admin audit fails closed.** `NullAuditSink.record_in_session`
+  now raises `AuditUnavailableError`: an install with no real sink cannot
+  silently claim a role change was audited. An audit-disabled mode is
+  never implicit for required admin mutations.
+- **Step-up seam (`nx_auth.stepup`).** Closed `StepUpAction` vocabulary
+  (`role_change`, `grant_admin`, `export`, `break_glass`, `mfa_change`,
+  `tenant_switch`, `bulk`, `reset_credential`, `force_logout`, `delete`)
+  plus an explicit `step_up_mode: mechanism|delta` install parameter.
+  `mechanism` requires a `StepUpVerifier` and enforces the kit’s
+  role/reset/force-logout endpoints (deactivation selects
+  `force_logout`); `delta` is the recorded product-local exception.
+  Install without a mode, or a mechanism without a verifier, fails boot
+  rather than silently skipping the check. Products can gate their own
+  routes with `require_step_up(action)`.
+- **Bounded audit details.** `AuditEvent.details` and a nullable
+  `audit_events.details` JSON column carry small non-secret display
+  metadata (e.g. `is_admin`/`is_active`, capped by `bounded_details`).
+  Products need an additive migration for the new column.
 
 ### Compatibility
 

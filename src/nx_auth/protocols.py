@@ -1,12 +1,26 @@
+from __future__ import annotations
+
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
+
+if TYPE_CHECKING:
+    from nx_auth.audit import AuditEvent
 
 
 class EmailAlreadyExists(Exception):
     """Register hit an existing email — maps to 409 (generic enough: the
     caller already proved control of the address by attempting to use
     it; enumeration by *absence* stays impossible via dummy-hash login)."""
+
+
+class LastAdminError(Exception):
+    """The mutation would leave the instance without an active admin.
+
+    Raised by a transaction-aware store inside the mutation transaction,
+    so the caller can map it to a 403 without the guard being bypassed by
+    a separate count-then-write cycle.
+    """
 
 
 @dataclass(frozen=True)
@@ -101,6 +115,43 @@ class UserStore(Protocol):
     def activity_counts(self) -> dict[str, int]:
         """Product-defined activity per user (user_id → count) for the
         admin listing; the reference store may return {}."""
+        ...
+
+
+@runtime_checkable
+class TransactionalAuditSink(Protocol):
+    def record_in_session(self, session: Any, event: AuditEvent) -> None:
+        """Insert `event` using the caller's live transaction.
+
+        Must not open or commit a separate session: the mutation and the
+        required audit row share one commit/rollback.
+        """
+        ...
+
+
+@runtime_checkable
+class TransactionalUserStore(Protocol):
+    def apply_user_mutation(
+        self,
+        user_id: str,
+        *,
+        is_active: bool | None = None,
+        is_admin: bool | None = None,
+        password_hash: str | None = None,
+        clear_lockout: bool = False,
+        bump_token_version: bool = False,
+        guard_last_admin: bool = False,
+        audit: TransactionalAuditSink | None = None,
+        audit_event: AuditEvent | None = None,
+    ) -> UserRecord | None:
+        """Apply a user-state mutation and its audit row atomically.
+
+        One transaction: the store change, the `ver` bump and the audit
+        row either all commit or all roll back. `guard_last_admin`
+        locks/counts admin rows inside that transaction before a
+        demotion/deactivation, so concurrent demotions cannot remove the
+        last admin. Returns `None` when the user does not exist.
+        """
         ...
 
 

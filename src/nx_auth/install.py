@@ -21,6 +21,7 @@ from nx_auth.shell import ShellSecretMiddleware
 
 if TYPE_CHECKING:
     from nx_auth.protocols import InstanceStore, SessionStore, UserStore
+    from nx_auth.stepup import StepUpMode, StepUpVerifier
 
 
 @dataclass
@@ -39,6 +40,10 @@ class AuthKit:
     owner_email: str = "owner@local"
     ip_limiter: RateLimiter = field(default_factory=RateLimiter)
     email_limiter: RateLimiter = field(default_factory=RateLimiter)
+    # Appended last so existing positional `AuthKit(...)` construction keeps
+    # its field order. Install() always sets both.
+    step_up: StepUpVerifier | None = None
+    step_up_mode: StepUpMode = "delta"
 
     @property
     def state(self) -> InstanceState:
@@ -85,6 +90,8 @@ def install(
     instance: InstanceStore,
     profiles: ProfileStore | None = None,
     audit: AuditSink | None = None,
+    step_up_mode: StepUpMode | None = None,
+    step_up: StepUpVerifier | None = None,
     shell_secret: str | None = None,
     shell_exempt_prefixes: tuple[str, ...] = (),
     owner_email: str = "owner@local",
@@ -102,7 +109,25 @@ def install(
       `shell_exempt_prefixes` lists navigation-served content routes
       (PDF iframes, `<img>`) that skip the shell token but must stay
       session-authenticated and owner-scoped.
+
+    `step_up_mode` is mandatory: `"mechanism"` requires a
+    `StepUpVerifier` and enforces it on the sensitive admin routes;
+    `"delta"` is the explicit, recorded product-local exception. An
+    unconfigured install fails boot rather than silently skipping the
+    check.
     """
+    if step_up_mode is None:
+        raise ValueError(
+            "install() requires step_up_mode='mechanism' or 'delta': "
+            "server admin routes must declare how step-up is enforced"
+        )
+    if step_up_mode == "mechanism" and step_up is None:
+        raise ValueError("step_up_mode='mechanism' requires a StepUpVerifier")
+    if step_up_mode == "delta" and step_up is not None:
+        raise ValueError(
+            "step_up_mode='delta' cannot take a StepUpVerifier; declare 'mechanism'"
+        )
+
     from nx_auth.dim import router as desktop_router
     from nx_auth.router import router as auth_router
     from nx_auth.user_admin import admin_router, me_router
@@ -119,6 +144,8 @@ def install(
         owner_email=owner_email,
         ip_limiter=RateLimiter(per_minute=config.auth_rate_per_minute),
         email_limiter=RateLimiter(per_minute=config.auth_email_rate_per_minute),
+        step_up=step_up,
+        step_up_mode=step_up_mode,
     )
     app.state.auth = kit
     app.include_router(auth_router)
@@ -157,7 +184,7 @@ def install(
     return kit
 
 
-def audit_rows(engine: Any) -> list[dict[str, str]]:
+def audit_rows(engine: Any) -> list[dict[str, Any]]:
     """Test/ops helper: read the `audit_events` table back as dicts."""
     from sqlalchemy import select
     from sqlalchemy.orm import sessionmaker
@@ -173,6 +200,7 @@ def audit_rows(engine: Any) -> list[dict[str, str]]:
                 "action": row.action,
                 "resource": row.resource,
                 "outcome": row.outcome,
+                "details": dict(row.details or {}),
             }
             for row in rows
         ]

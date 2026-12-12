@@ -129,12 +129,60 @@ Contract cases 20 + 21; `tests/test_headers.py` proves them kit-side.
 - `local-boot` dies when the instance leaves `open`; mode flips are
   admin-only and never launch-time.
 
+## Step-up
+
+`nx_auth.stepup` is the **seam**, not a factor implementation. It owns the
+closed `StepUpAction` vocabulary (`role_change`, `grant_admin`, `export`,
+`break_glass`, `mfa_change`, `tenant_switch`, `bulk`, `reset_credential`,
+`force_logout`, `delete`) and the enforcement point; the proof itself stays
+product-local because only the product knows which factors its accounts
+enrolled (local password, TOTP/recovery, WebAuthn, federated assertion).
+
+- `install()` **requires** an explicit `step_up_mode`:
+  - `"mechanism"` requires a `StepUpVerifier`; the kit's user-admin
+    role/activation, reset-password and force-logout endpoints refuse a
+    missing proof with **403**
+    `{"code": "step_up_required", "action": "…"}` and audit the outcome
+    (`auth.step_up`, `ok`/`denied`). Deactivation selects
+    `force_logout` (a payload that also changes the admin grant needs
+    both proofs).
+  - `"delta"` is the explicit, recorded product-local exception (no
+    verifier; the product records its dated ADR-0082 delta).
+  - A missing mode, `mechanism` without a verifier, or `delta` with a
+    verifier fails install/boot rather than silently skipping the check.
+- Products can gate their own routes with
+  `Depends(require_step_up(StepUpAction.EXPORT))`.
+- Instance transitions use password re-verification as their step-up
+  mechanism (the `open → authenticated` owner-credential case is the
+  documented §4.5 exception where the password is being set).
+
 ## Audit
 
 `kit.record(actor, action, resource, outcome=…)` writes through the
 configured `AuditSink` (`NullAuditSink` by default; products supply
 their own row sink — `nx_auth.install.audit_rows(engine)` is a
 reference extractor).
+
+Admin mutations that must never lose their audit row use the
+transactional path instead: `TransactionalUserStore.apply_user_mutation`
+calls `TransactionalAuditSink.record_in_session(session, event)` before
+commit. `SqlUserStore`/`SqlAuditSink` implement both, so the role/status
+change, reset-password and force-logout either commit with their audit
+row or roll back together (injected-failure tests prove it). A custom
+store must implement the documented `apply_user_mutation` contract (see
+[integration.md](integration.md#stores-consumer-owned-schema)); a store
+without it is refused with 500 rather than falling back to a separate
+best-effort commit. `NullAuditSink.record_in_session` raises
+`AuditUnavailableError`, so audit-disabled installs cannot silently
+succeed for required admin mutations.
+
+The last-admin guard locks the admin rows, applies the proposed change,
+then counts **active** admins (`is_admin AND is_active`) in the same
+transaction. PostgreSQL uses ordered `SELECT … FOR UPDATE`; SQLite, where
+that is a no-op, takes `BEGIN IMMEDIATE` so separate processes sharing
+the database serialize the read-count-write. Audit rows may carry
+bounded non-secret `details` (capped by `bounded_details`); never put
+credentials, tokens or hashes there.
 
 ### Kit action vocabulary
 
@@ -157,6 +205,7 @@ reference extractor).
 | `admin.password_reset` | admin-set password | target user id | — |
 | `admin.force_logout` | forced family revocation | target user id | — |
 | `admin.instance_transition` | `PATCH /admin/instance` | instance | — |
+| `auth.step_up` | step-up proof accepted / refused | action name | `ok` / `denied` |
 
 `actor` is the acting user id — or the **client IP** for
 pre-authentication denials (there is no user yet). Products are
@@ -184,7 +233,9 @@ Assumed adversaries:
 1. Multi-replica rate limiting / lockout requires a shared store (S-P5).
 2. Password breach screening (S-P3) and email verify/reset flows (S-P4)
    are planned, not present — password auth is the only factor unless a
-   product adds TOTP (health does; kit core does not yet, S-P2).
+   product adds TOTP (health does; kit core does not yet, S-P2). The
+   step-up **seam** ships (`nx_auth.stepup`), but the proof mechanism
+   remains product-local by design.
 3. WebAuthn/passkeys (S-P1) and OIDC (S-P7) are demand-gated.
 4. External penetration testing (S-P6) gates any public-internet
    deployment.

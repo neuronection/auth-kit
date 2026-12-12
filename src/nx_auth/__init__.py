@@ -21,6 +21,13 @@ from nx_auth.instance import (
 )
 from nx_auth.keys import KeyRing
 from nx_auth.principal import Principal
+from nx_auth.stepup import (
+    StepUpAction,
+    StepUpMode,
+    StepUpVerifier,
+    enforce_step_up,
+    require_step_up,
+)
 from nx_auth.tokens import AuthMode, TokenError, TokenKind, mint_token, verify_token
 
 __version__ = "0.7.0"
@@ -36,9 +43,13 @@ __all__ = [
     "InstanceState",
     "KeyRing",
     "Principal",
+    "StepUpAction",
+    "StepUpMode",
+    "StepUpVerifier",
     "TokenError",
     "TokenKind",
     "__version__",
+    "enforce_step_up",
     "get_current_user",
     "get_optional_principal",
     "initialize_instance",
@@ -49,6 +60,7 @@ __all__ = [
     "read_state",
     "request_transition",
     "require_admin",
+    "require_step_up",
     "validate_boot_config",
     "verify_token",
 ]
