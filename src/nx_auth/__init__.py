@@ -22,29 +22,37 @@ from nx_auth.instance import (
 from nx_auth.keys import KeyRing
 from nx_auth.principal import Principal
 from nx_auth.stepup import (
+    DEFAULT_STEP_UP_TTL_SECONDS,
+    InMemoryStepUpStore,
+    PasswordStepUpVerifier,
     StepUpAction,
     StepUpMode,
+    StepUpProofStore,
     StepUpVerifier,
     enforce_step_up,
     require_step_up,
 )
 from nx_auth.tokens import AuthMode, TokenError, TokenKind, mint_token, verify_token
 
-__version__ = "0.7.0"
+__version__ = "0.8.0"
 
 __all__ = [
     "AUTH_KNOB_ENV_NAMES",
+    "DEFAULT_STEP_UP_TTL_SECONDS",
     "AuthConfig",
     "AuthKit",
     "AuthMode",
     "BootConfigError",
     "IdentityMode",
+    "InMemoryStepUpStore",
     "InstanceMode",
     "InstanceState",
     "KeyRing",
+    "PasswordStepUpVerifier",
     "Principal",
     "StepUpAction",
     "StepUpMode",
+    "StepUpProofStore",
     "StepUpVerifier",
     "TokenError",
     "TokenKind",

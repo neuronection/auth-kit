@@ -195,9 +195,13 @@ def apply_user_mutation(
 ```
 
 `install()` also requires `step_up_mode="mechanism"` (with a
-`StepUpVerifier`) or `"delta"` (the explicit product-local exception);
+`StepUpVerifier`, or with a product `StepUpProofStore` for the kit's
+password mechanism) or `"delta"` (the explicit product-local exception);
 an unconfigured install fails boot (see
-[security.md](security.md#step-up)). The additive nullable
+[security.md](security.md#step-up)). Products opting into the password
+mechanism own the proof table (a SQL `StepUpProofStore` implementation
+keyed by session family + action) and pass it as `step_up_store`; the kit
+then mounts `POST /api/v1/auth/step-up`. The additive nullable
 `audit_events.details` JSON column needs a product migration; it carries
 only bounded non-secret display metadata.
 
