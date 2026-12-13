@@ -6,6 +6,9 @@ on:
   schedule:
     - cron: "0 4 * * 1"
 
+permissions:
+  contents: read
+
 # Cancel superseded PR validation; never cancel a main, scheduled or manual
 # run — a release step may read the merged-SHA result (plan 81). Same shape as
 # Career/Study/Desktop's CI.
