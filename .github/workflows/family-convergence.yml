@@ -20,6 +20,9 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 # Cancel superseded PR convergence runs; never cancel a main or manual run
 # (plan 81). Group is distinct from ci.yml so a CI push cannot cancel this.
 concurrency:
