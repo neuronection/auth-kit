@@ -131,15 +131,17 @@ Contract cases 20 + 21; `tests/test_headers.py` proves them kit-side.
 
 ## Step-up
 
-`nx_auth.stepup` is the **seam**, not a factor implementation. It owns the
-closed `StepUpAction` vocabulary (`role_change`, `grant_admin`, `export`,
-`break_glass`, `mfa_change`, `tenant_switch`, `bulk`, `reset_credential`,
-`force_logout`, `delete`) and the enforcement point; the proof itself stays
-product-local because only the product knows which factors its accounts
-enrolled (local password, TOTP/recovery, WebAuthn, federated assertion).
+`nx_auth.stepup` owns the closed `StepUpAction` vocabulary (`role_change`,
+`grant_admin`, `export`, `break_glass`, `mfa_change`, `tenant_switch`,
+`bulk`, `reset_credential`, `force_logout`, `delete`) and the enforcement
+point. The proof mechanism is chosen by the product because only the
+product knows which factors its accounts enrolled (local password,
+TOTP/recovery, WebAuthn, federated assertion). From 0.8.0 the kit ships a
+reusable **password** mechanism; its persistence stays product-owned.
 
 - `install()` **requires** an explicit `step_up_mode`:
-  - `"mechanism"` requires a `StepUpVerifier`; the kit's user-admin
+  - `"mechanism"` requires a `StepUpVerifier` (or a `step_up_store`, which
+    installs the kit's `PasswordStepUpVerifier`); the kit's user-admin
     role/activation, reset-password and force-logout endpoints refuse a
     missing proof with **403**
     `{"code": "step_up_required", "action": "…"}` and audit the outcome
@@ -147,14 +149,56 @@ enrolled (local password, TOTP/recovery, WebAuthn, federated assertion).
     `force_logout` (a payload that also changes the admin grant needs
     both proofs).
   - `"delta"` is the explicit, recorded product-local exception (no
-    verifier; the product records its dated ADR-0082 delta).
-  - A missing mode, `mechanism` without a verifier, or `delta` with a
-    verifier fails install/boot rather than silently skipping the check.
+    verifier; the product records its dated exception).
+  - A missing mode, `mechanism` without a verifier/store, `delta` with a
+    verifier or store, or a store that does not belong to the configured
+    `PasswordStepUpVerifier` fails install/boot rather than silently
+    skipping the check.
 - Products can gate their own routes with
   `Depends(require_step_up(StepUpAction.EXPORT))`.
 - Instance transitions use password re-verification as their step-up
   mechanism (the `open → authenticated` owner-credential case is the
   documented §4.5 exception where the password is being set).
+
+### Password mechanism (opt-in, 0.8.0)
+
+```python
+from nx_auth import install
+from nx_auth.stepup import PasswordStepUpVerifier
+
+install(
+    app,
+    ...,
+    step_up_mode="mechanism",
+    step_up=PasswordStepUpVerifier(store),  # or step_up_store=store
+)
+```
+
+The product implements `StepUpProofStore` (`register` / `valid`) as a SQL
+table keyed by the session family, so a proof issued by one worker is seen
+by every worker and survives a restart. `InMemoryStepUpStore` ships for
+tests and single-process deployments only.
+
+With the password mechanism configured, `POST /api/v1/auth/step-up` is
+mounted (and answers 404 otherwise). It requires an authenticated session
+**and** CSRF, takes `{"action": <StepUpAction>, "password": "…"}`, and:
+
+- verifies the caller's current password through the kit's user store and
+  password helper — the password is never persisted, logged or audited;
+- registers a proof bound to the **session family** and the requested
+  action for `PasswordStepUpVerifier.ttl_seconds` (default 600);
+- fails closed: missing `principal.family_id` ⇒ **403**
+  `{"code": "step_up_unavailable"}` (a family-bound proof is impossible),
+  wrong password ⇒ **401** `{"code": "step_up_failed"}` (one generic answer,
+  no oracle) plus a `denied` audit row, unknown action ⇒ **422**;
+- rides the same per-IP/per-email auth rate limit and the login lockout
+  counter as the other password-confirming actions (**423** while locked);
+- audits issuance (`auth.step_up`, `ok`). A proof is reusable inside its
+  TTL but never authorizes another action or another session family.
+
+The verifier only checks the store: `install()` never writes proofs itself.
+A product that wants TOTP/WebAuthn supplies its own `StepUpVerifier` and
+owns proof issuance — no store, no kit endpoint.
 
 ## Audit
 
@@ -205,7 +249,7 @@ credentials, tokens or hashes there.
 | `admin.password_reset` | admin-set password | target user id | — |
 | `admin.force_logout` | forced family revocation | target user id | — |
 | `admin.instance_transition` | `PATCH /admin/instance` | instance | — |
-| `auth.step_up` | step-up proof accepted / refused | action name | `ok` / `denied` |
+| `auth.step_up` | step-up proof issued / accepted / refused | action name | `ok` / `denied` |
 
 `actor` is the acting user id — or the **client IP** for
 pre-authentication denials (there is no user yet). Products are
@@ -234,8 +278,9 @@ Assumed adversaries:
 2. Password breach screening (S-P3) and email verify/reset flows (S-P4)
    are planned, not present — password auth is the only factor unless a
    product adds TOTP (health does; kit core does not yet, S-P2). The
-   step-up **seam** ships (`nx_auth.stepup`), but the proof mechanism
-   remains product-local by design.
+   kit ships the opt-in DB-backed **password** step-up mechanism
+   (`PasswordStepUpVerifier` + a product `StepUpProofStore`); TOTP/WebAuthn
+   proofs remain product-local by design.
 3. WebAuthn/passkeys (S-P1) and OIDC (S-P7) are demand-gated.
 4. External penetration testing (S-P6) gates any public-internet
    deployment.

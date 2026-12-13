@@ -15,6 +15,7 @@ everything else is enforced (see [enforcement.md](enforcement.md)).
 | `POST /logout-all` | session | revoke every family for the user, bump `ver`, clear cookies. |
 | `GET /me` | session | the `PublicUser` shape (`id`, `email`, `full_name`, `is_admin`, `is_active`) — never hashes/counters. |
 | `POST /demo` | — | demo login — answers only on `demo_mode=true` instances (else 401/404), mints the fixed `demo_user_id` identity (never admin, even as user #1). |
+| `POST /step-up` | session + CSRF | password proof for a sensitive action: `{"action": <StepUpAction>, "password": "…"}`. `200 {"action", "expires_at"}` registers a family/action-bound proof for the configured TTL; wrong password **401** `{"code": "step_up_failed"}` (generic) + denied audit, no session family **403** `{"code": "step_up_unavailable"}`, unknown action **422**. Mounted only with the password step-up mechanism (404 otherwise). |
 | `POST /desktop/exchange` | shell token / loopback | Desktop Identity Mode only — see [desktop-mode.md](desktop-mode.md). 404 on server entrypoints. |
 
 Register and login are rate-limited per IP and per email
@@ -57,6 +58,12 @@ requires both actions. `step_up_mode="delta"` is the explicit
 product-local exception; an unconfigured install fails boot
 ([security.md](security.md#step-up)).
 
+Pass a product `StepUpProofStore` as `step_up_store` (or
+`step_up=PasswordStepUpVerifier(store)`) to use the kit's password proof:
+`POST /api/v1/auth/step-up` then issues the proofs the verifier reads.
+Products that bring another factor (TOTP/WebAuthn) keep their own proof
+issuance and mount no kit endpoint.
+
 ### Instance transitions
 
 `nx_auth.instance.request_transition` is the only mode-change path:
@@ -82,6 +89,7 @@ without a password; every other caller must send their current password
 | `POST /auth/register` | `{"email" (3..320), "password" (1..1024), "full_name" (≤200, default "")}` |
 | `POST /auth/login` | `{"email", "password"}` |
 | `POST /auth/refresh` | empty (identity rides the refresh cookie) |
+| `POST /auth/step-up` | `{"action": <StepUpAction>, "password"}` |
 | `PATCH /me/password` | `{"current_password", "new_password"}` |
 | `DELETE /me` | `{"password"}` |
 | `PATCH /admin/users/{id}` | `{"is_active"?, "is_admin"?}` (both nullable; omitted = unchanged) |

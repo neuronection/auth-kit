@@ -21,7 +21,7 @@ from nx_auth.shell import ShellSecretMiddleware
 
 if TYPE_CHECKING:
     from nx_auth.protocols import InstanceStore, SessionStore, UserStore
-    from nx_auth.stepup import StepUpMode, StepUpVerifier
+    from nx_auth.stepup import StepUpMode, StepUpProofStore, StepUpVerifier
 
 
 @dataclass
@@ -41,9 +41,13 @@ class AuthKit:
     ip_limiter: RateLimiter = field(default_factory=RateLimiter)
     email_limiter: RateLimiter = field(default_factory=RateLimiter)
     # Appended last so existing positional `AuthKit(...)` construction keeps
-    # its field order. Install() always sets both.
+    # its field order. Install() always sets the mode and verifier.
     step_up: StepUpVerifier | None = None
     step_up_mode: StepUpMode = "delta"
+    #: Proof persistence for the kit's password mechanism. Present only when
+    #: `PasswordStepUpVerifier` is configured; products' SQL stores implement
+    #: `StepUpProofStore`.
+    step_up_store: StepUpProofStore | None = None
 
     @property
     def state(self) -> InstanceState:
@@ -92,6 +96,7 @@ def install(
     audit: AuditSink | None = None,
     step_up_mode: StepUpMode | None = None,
     step_up: StepUpVerifier | None = None,
+    step_up_store: StepUpProofStore | None = None,
     shell_secret: str | None = None,
     shell_exempt_prefixes: tuple[str, ...] = (),
     owner_email: str = "owner@local",
@@ -115,18 +120,54 @@ def install(
     `"delta"` is the explicit, recorded product-local exception. An
     unconfigured install fails boot rather than silently skipping the
     check.
+
+    `step_up_store` opts into the kit's password proof primitive and
+    mounts `POST /api/v1/auth/step-up`: pass the product's
+    `StepUpProofStore` (SQL table) and, optionally, an explicit
+    `PasswordStepUpVerifier(store)` as `step_up`. With only the store the
+    kit builds `PasswordStepUpVerifier(store)`; with only
+    `step_up=PasswordStepUpVerifier(store)` the endpoint mounts from the
+    verifier's store. A non-password verifier never mounts the endpoint —
+    that product owns its own proof issuance.
     """
     if step_up_mode is None:
         raise ValueError(
             "install() requires step_up_mode='mechanism' or 'delta': "
             "server admin routes must declare how step-up is enforced"
         )
-    if step_up_mode == "mechanism" and step_up is None:
-        raise ValueError("step_up_mode='mechanism' requires a StepUpVerifier")
-    if step_up_mode == "delta" and step_up is not None:
-        raise ValueError(
-            "step_up_mode='delta' cannot take a StepUpVerifier; declare 'mechanism'"
-        )
+    from nx_auth.stepup import PasswordStepUpVerifier, step_up_router
+
+    if step_up_mode == "mechanism":
+        if step_up is None:
+            if step_up_store is None:
+                raise ValueError(
+                    "step_up_mode='mechanism' requires a StepUpVerifier "
+                    "(or a step_up_store for the kit's password mechanism)"
+                )
+            step_up = PasswordStepUpVerifier(step_up_store)
+        if step_up_store is not None:
+            if not isinstance(step_up, PasswordStepUpVerifier):
+                raise ValueError(
+                    "step_up_store requires the kit's PasswordStepUpVerifier; "
+                    "a product factor owns its own proof endpoint"
+                )
+            if step_up.store is not step_up_store:
+                raise ValueError(
+                    "step_up_store and PasswordStepUpVerifier(store) name "
+                    "different stores; pass one store"
+                )
+        elif isinstance(step_up, PasswordStepUpVerifier):
+            # The verifier carries the store: mount the password endpoint.
+            step_up_store = step_up.store
+    else:  # delta
+        if step_up is not None:
+            raise ValueError(
+                "step_up_mode='delta' cannot take a StepUpVerifier; declare 'mechanism'"
+            )
+        if step_up_store is not None:
+            raise ValueError(
+                "step_up_mode='delta' cannot take a step_up_store; declare 'mechanism'"
+            )
 
     from nx_auth.dim import router as desktop_router
     from nx_auth.router import router as auth_router
@@ -146,9 +187,14 @@ def install(
         email_limiter=RateLimiter(per_minute=config.auth_email_rate_per_minute),
         step_up=step_up,
         step_up_mode=step_up_mode,
+        step_up_store=step_up_store,
     )
     app.state.auth = kit
     app.include_router(auth_router)
+    if step_up_store is not None:
+        # Mounted only with the password mechanism configured: an install
+        # without it keeps answering 404 on the path.
+        app.include_router(step_up_router)
     app.include_router(me_router)
     app.include_router(admin_router)
     if config.identity_mode == "desktop":

@@ -626,7 +626,7 @@ wheels = [
 
 [[package]]
 name = "neuronection-auth-kit"
-version = "0.7.0"
+version = "0.8.0"
 source = { editable = "." }
 dependencies = [
     { name = "bcrypt" },

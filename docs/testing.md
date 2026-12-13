@@ -56,7 +56,7 @@ from nx_auth.testing import (
 
 | Helper | Purpose |
 |---|---|
-| `make_test_app(auth_mode=…, identity_mode=…, demo=…, registration=…, cookie_secure=…, shell_secret=…, require_shell_secret=…, lockout_threshold=…, rate_per_minute=…)` | batteries-included app: in-memory SQLite, reference stores, audit sink, `install()` applied. `auth_mode=None` simulates a fresh DB (fail-closed ⇒ authenticated) |
+| `make_test_app(auth_mode=…, identity_mode=…, demo=…, registration=…, cookie_secure=…, shell_secret=…, require_shell_secret=…, lockout_threshold=…, rate_per_minute=…, step_up_mode=…, step_up=…, step_up_store=…)` | batteries-included app: in-memory SQLite, reference stores, audit sink, `install()` applied. `auth_mode=None` simulates a fresh DB (fail-closed ⇒ authenticated) |
 | `make_test_keyring()` | deterministic ring for token tests |
 | `forge_token(key, claims, algorithm=…)` | mint malformed/foreign tokens for rejection tests (wrong key, wrong kind, stale `ver`, expired…) |
 | `assert_cookie_flags(lines, name, http_only=…, secure=…, path=…)` | exact cookie-flag assertions (case-insensitive `SameSite`) |

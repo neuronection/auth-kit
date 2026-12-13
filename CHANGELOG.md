@@ -5,7 +5,7 @@ All notable changes to **neuronection-auth-kit** are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.8.0] - 2026-12-13
 
 ### Added
 
@@ -60,6 +60,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Install without a mode, or a mechanism without a verifier, fails boot
   rather than silently skipping the check. Products can gate their own
   routes with `require_step_up(action)`.
+- **Step-up password primitive (plan 89).** `nx_auth.stepup` gains a
+  reusable, product-agnostic proof mechanism beside the existing seam:
+  `StepUpProofStore` (`register`/`valid`, family- and action-bound),
+  `InMemoryStepUpStore` for tests/single-process use, and
+  `PasswordStepUpVerifier(store, ttl_seconds=600)`. `install()` accepts
+  `step_up_store` (auto-builds the verifier) or
+  `step_up=PasswordStepUpVerifier(store)` and then mounts
+  `POST /api/v1/auth/step-up`: authenticated + CSRF, current-password
+  verification through the kit's user store/password helper, then a proof
+  for `(family, action)` for the TTL. Wrong password is a generic **401**
+  `{"code": "step_up_failed"}` + denied audit, a missing session family
+  **403** `{"code": "step_up_unavailable"}`, an unknown action **422**;
+  the call rides the auth rate limit and login lockout counter and never
+  persists/logs/audits the password. The proof is reusable inside its TTL
+  but never crosses actions or families. Products own the SQL store; the
+  mechanism is opt-in, `delta` remains the explicit no-op, and no
+  endpoint is mounted without it.
 - **Bounded audit details.** `AuditEvent.details` and a nullable
   `audit_events.details` JSON column carry small non-secret display
   metadata (e.g. `is_admin`/`is_active`, capped by `bounded_details`).
@@ -71,6 +88,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   arguments and `SessionStore.touch` is new. Custom (non-
   `SqlSessionStore`) implementations must accept them; products bump the
   kit pin in the same wave as their migration.
+- `install()` gains optional `step_up_store`; existing installs keep
+  working unchanged (no store ⇒ no `/auth/step-up` route, `delta`
+  untouched). A product already passing its own `StepUpVerifier` sees no
+  behavior change unless it adopts the password mechanism.
 
 ### Migration (products)
 
@@ -78,6 +99,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (study/career run their own Alembic; `create_all` never alters) and
   register them in the lifecycle inventory as personal data with the
   session-lifetime retention rule.
+- Products adopting the password step-up mechanism add their own
+  `step_up_proofs`-style table (family id + action, issuing methods,
+  issued/expiry timestamps) behind `StepUpProofStore`. Keep the expiry
+  index in the cleanup job; the kit never creates or prunes it.
 
 ## [0.7.0] - 2026-11-20
 
