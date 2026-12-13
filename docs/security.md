@@ -149,7 +149,7 @@ reusable **password** mechanism; its persistence stays product-owned.
     `force_logout` (a payload that also changes the admin grant needs
     both proofs).
   - `"delta"` is the explicit, recorded product-local exception (no
-    verifier; the product records its dated ADR-0082 delta).
+    verifier; the product records its dated exception).
   - A missing mode, `mechanism` without a verifier/store, `delta` with a
     verifier or store, or a store that does not belong to the configured
     `PasswordStepUpVerifier` fails install/boot rather than silently

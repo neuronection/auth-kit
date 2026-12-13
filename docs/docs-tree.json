@@ -1,0 +1,72 @@
+[
+  {
+    "file": "README.md",
+    "title": "Auth kit",
+    "description": "Documentation index for the family authentication kit."
+  },
+  {
+    "file": "architecture.md",
+    "title": "Architecture",
+    "description": "Module boundaries and the authentication architecture."
+  },
+  {
+    "file": "atrest.md",
+    "title": "At-rest secrets",
+    "description": "How secrets are stored and protected at rest."
+  },
+  {
+    "file": "desktop-mode.md",
+    "title": "Desktop mode",
+    "description": "Desktop identity mode and the local-first boot path."
+  },
+  {
+    "file": "endpoints.md",
+    "title": "Endpoints",
+    "description": "HTTP endpoints exposed by the kit and their contracts."
+  },
+  {
+    "file": "enforcement.md",
+    "title": "Enforcement",
+    "description": "Where and how authorization is enforced."
+  },
+  {
+    "file": "identity-model.md",
+    "title": "Identity model",
+    "description": "Principals, users, sessions and family identity."
+  },
+  {
+    "file": "integration.md",
+    "title": "Integration",
+    "description": "Installing and integrating the kit in a product."
+  },
+  {
+    "file": "oauth.md",
+    "title": "OAuth",
+    "description": "OAuth client support and its boundaries."
+  },
+  {
+    "file": "opaque-credentials.md",
+    "title": "Opaque credentials",
+    "description": "The opaque credential core and its guarantees."
+  },
+  {
+    "file": "secrets.md",
+    "title": "Secrets",
+    "description": "Secret storage and handling rules."
+  },
+  {
+    "file": "security.md",
+    "title": "Security",
+    "description": "Security model, cookies, CSRF and step-up re-authentication."
+  },
+  {
+    "file": "testing.md",
+    "title": "Testing",
+    "description": "The test kit and fixtures."
+  },
+  {
+    "file": "tokens-and-cookies.md",
+    "title": "Tokens and cookies",
+    "description": "Token, cookie and session semantics."
+  }
+]
