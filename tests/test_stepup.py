@@ -1,4 +1,5 @@
-"""The password step-up primitive (0.8.0): store, verifier, endpoint.
+"""The password step-up primitive (0.8.0; product-delta actions 0.9.0):
+store, verifier, endpoint.
 
 Covers the proof lifecycle end to end: a fresh password proof authorizes
 exactly one action for one session family, until the TTL elapses; a wrong
@@ -87,8 +88,14 @@ def test_password_proof_authorizes_an_admin_mutation() -> None:
 
 def test_proof_is_action_isolated_and_replayable_inside_the_ttl() -> None:
     app = make_test_app(step_up_mode="mechanism", step_up_store=InMemoryStepUpStore())
-    _probe(app, StepUpAction.EXPORT)
-    _probe(app, StepUpAction.DELETE)
+    for action in (
+        StepUpAction.EXPORT,
+        StepUpAction.DELETE,
+        StepUpAction.AI_CONFIG,
+        StepUpAction.PERSONA_ADMIN,
+        StepUpAction.TOOL_CONNECTOR,
+    ):
+        _probe(app, action)
     with TestClient(app) as client:
         _register(client)
         assert client.get("/probe/export").status_code == 403
@@ -103,6 +110,39 @@ def test_proof_is_action_isolated_and_replayable_inside_the_ttl() -> None:
             "code": "step_up_required",
             "action": "delete",
         }
+        # The product-delta actions are independent of export/delete too.
+        assert _prove(client, StepUpAction.AI_CONFIG).status_code == 200
+        assert client.get("/probe/ai_config").status_code == 200
+        for other in (StepUpAction.PERSONA_ADMIN, StepUpAction.TOOL_CONNECTOR):
+            denied = client.get(f"/probe/{other.value}")
+            assert denied.status_code == 403
+            assert denied.json()["detail"] == {
+                "code": "step_up_required",
+                "action": other.value,
+            }
+
+
+@pytest.mark.parametrize(
+    "action",
+    [
+        StepUpAction.AI_CONFIG,
+        StepUpAction.PERSONA_ADMIN,
+        StepUpAction.TOOL_CONNECTOR,
+    ],
+)
+def test_product_delta_actions_round_trip_through_the_endpoint(
+    action: StepUpAction,
+) -> None:
+    app = make_test_app(step_up_mode="mechanism", step_up_store=InMemoryStepUpStore())
+    _probe(app, action)
+    with TestClient(app) as client:
+        _register(client)
+        assert client.get(f"/probe/{action.value}").status_code == 403
+        proof = _prove(client, action)
+        assert proof.status_code == 200, proof.text
+        assert proof.json()["action"] == action.value
+        assert "password" not in proof.json()
+        assert client.get(f"/probe/{action.value}").status_code == 200
 
 
 def test_expired_proof_fails_closed() -> None:
@@ -271,8 +311,11 @@ def test_step_up_shares_the_login_lockout_counter() -> None:
 
 def test_delta_stays_the_explicit_no_op_and_has_no_endpoint() -> None:
     app = make_test_app(step_up_mode="delta")
+    _probe(app, StepUpAction.AI_CONFIG)
     with TestClient(app) as client:
         _register(client)
+        # Delta performs no check for any action, old or new.
+        assert client.get("/probe/ai_config").status_code == 200
         target = app.state.auth.users.create(email=OTHER_EMAIL, password_hash=None)
         allowed = client.patch(
             f"/api/v1/admin/users/{target.id}",
@@ -280,14 +323,15 @@ def test_delta_stays_the_explicit_no_op_and_has_no_endpoint() -> None:
             headers=csrf_headers(client),
         )
         assert allowed.status_code == 200, allowed.text
-        assert (
-            client.post(
-                "/api/v1/auth/step-up",
-                json={"action": "export", "password": PASSWORD},
-                headers=csrf_headers(client),
-            ).status_code
-            == 404
-        )
+        for action in ("export", "ai_config", "persona_admin", "tool_connector"):
+            assert (
+                client.post(
+                    "/api/v1/auth/step-up",
+                    json={"action": action, "password": PASSWORD},
+                    headers=csrf_headers(client),
+                ).status_code
+                == 404
+            )
 
     with pytest.raises(ValueError, match="cannot take a step_up_store"):
         make_test_app(step_up_mode="delta", step_up_store=InMemoryStepUpStore())

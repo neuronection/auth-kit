@@ -133,11 +133,18 @@ Contract cases 20 + 21; `tests/test_headers.py` proves them kit-side.
 
 `nx_auth.stepup` owns the closed `StepUpAction` vocabulary (`role_change`,
 `grant_admin`, `export`, `break_glass`, `mfa_change`, `tenant_switch`,
-`bulk`, `reset_credential`, `force_logout`, `delete`) and the enforcement
-point. The proof mechanism is chosen by the product because only the
-product knows which factors its accounts enrolled (local password,
-TOTP/recovery, WebAuthn, federated assertion). From 0.8.0 the kit ships a
-reusable **password** mechanism; its persistence stays product-owned.
+`bulk`, `reset_credential`, `force_logout`, `delete`, `ai_config`,
+`persona_admin`, `tool_connector`) and the enforcement point. The proof
+mechanism is chosen by the product because only the product knows which
+factors its accounts enrolled (local password, TOTP/recovery, WebAuthn,
+federated assertion). From 0.8.0 the kit ships a reusable **password**
+mechanism; its persistence stays product-owned.
+
+`ai_config` (AI provider/model/task/settings configuration), `persona_admin`
+(persona publish/default/lock/delete) and `tool_connector` (MCP/tool
+connector settings and credential-token operations) are the product-delta
+configuration actions. The closed-set doctrine is unchanged: a proof for
+one action never authorizes another.
 
 - `install()` **requires** an explicit `step_up_mode`:
   - `"mechanism"` requires a `StepUpVerifier` (or a `step_up_store`, which
