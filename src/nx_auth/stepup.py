@@ -18,6 +18,12 @@ does not have.
 
 Products may also gate their own routes with
 ``Depends(require_step_up(StepUpAction.EXPORT))``.
+
+The closed vocabulary carries both the user-admin actions and the
+product-delta configuration actions (``ai_config`` provider/model/settings,
+``persona_admin`` persona lifecycle, ``tool_connector`` MCP/tool connector
+settings and credential tokens). A proof for one action never authorizes
+another.
 """
 
 from __future__ import annotations
@@ -64,6 +70,9 @@ class StepUpAction(StrEnum):
     RESET_CREDENTIAL = "reset_credential"
     FORCE_LOGOUT = "force_logout"
     DELETE = "delete"
+    AI_CONFIG = "ai_config"
+    PERSONA_ADMIN = "persona_admin"
+    TOOL_CONNECTOR = "tool_connector"
 
 
 @runtime_checkable

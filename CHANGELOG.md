@@ -5,6 +5,26 @@ All notable changes to **neuronection-auth-kit** are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.0] - 2026-12-14
+
+### Added
+
+- **Product-delta step-up actions.** The closed `StepUpAction` vocabulary
+  gains `ai_config` (admin AI provider/model/task/settings configuration),
+  `persona_admin` (persona publish/default/lock/delete) and
+  `tool_connector` (MCP/tool connector settings and credential-token
+  operations), matching the local actions health already enforces so
+  career and study share the family vocabulary. `POST
+  /api/v1/auth/step-up` already accepts any `StepUpAction`, so no route
+  change is needed. The closed-set doctrine is unchanged: a proof for one
+  action never authorizes another action or another session family, and
+  `delta` remains the explicit no-op.
+
+### Compatibility
+
+- Purely additive: no endpoint, store or `install()` signature changes.
+  Products gate the new actions with `require_step_up(StepUpAction.…)`.
+
 ## [0.8.0] - 2026-12-13
 
 ### Added

@@ -34,7 +34,7 @@ from nx_auth.stepup import (
 )
 from nx_auth.tokens import AuthMode, TokenError, TokenKind, mint_token, verify_token
 
-__version__ = "0.8.0"
+__version__ = "0.9.0"
 
 __all__ = [
     "AUTH_KNOB_ENV_NAMES",
