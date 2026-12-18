@@ -39,6 +39,15 @@ indexed lookup prefix plus a constant-time sha256 compare, and it can
 never be minted or verified through `mint_token`/`verify_token` (both
 reject it).
 
+`mcp_access` (ADR-0088 / `nx_auth.mcp_oauth`) is the closed native-device
+MCP access token kind: an ES256 JWT (≤5 min) signed by the separate
+`McpSigningKeys` material — never a `KeyRing` key — with `iss` = configured
+public base URL, `aud` = `<issuer>/api/v1/mcp-server`, `sub`, `binding_id`,
+`client_id`, closed product `scope`, `iat`/`exp`/`jti`, `epoch` (checked
+against restore/key-removal epochs) and optional `cnf.jkt` for DPoP-bound
+tokens; future `iat` skew is at most 60 s. Refresh families are opaque,
+SHA-256 hashed at rest and never JWTs. See [oauth-server.md](oauth-server.md).
+
 `verify_token(ring, config, token, kind=…, auth_mode=…, …)` checks
 signature, kind, expiry, and instance-mode admissibility and returns the
 claims; any mismatch raises `TokenError`. `family_id_of(claims)` reads

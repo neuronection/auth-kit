@@ -45,6 +45,11 @@
     "description": "OAuth client support and its boundaries."
   },
   {
+    "file": "oauth-server.md",
+    "title": "MCP OAuth server",
+    "description": "Native-device/MCP authorization server, keys, stores and restore."
+  },
+  {
     "file": "opaque-credentials.md",
     "title": "Opaque credentials",
     "description": "The opaque credential core and its guarantees."

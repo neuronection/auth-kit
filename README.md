@@ -32,10 +32,13 @@ Optional native-device/MCP OAuth extra (pinned `authlib==1.9.5` and
 pip install "neuronection-auth-kit[native-oauth]"  # or: uv add "neuronection-auth-kit[native-oauth]"
 ```
 
-The extra reserves the dependency surface for the native-device/MCP
-OAuth module; that module lands separately. Dev/CI install
-`.[dev,native-oauth]` so `scripts/verify.sh` and `pip-audit` cover the
-pinned dependencies.
+The extra powers the opt-in native-device/MCP OAuth server module
+(`nx_auth.mcp_oauth`): metadata, PKCE/device grants, separate MCP signing
+keys/JWKS, rotating refresh families, atomic replay/epoch stores and a
+default-off DPoP decision layer. Remote authorization-server routes stay
+unmounted unless `MCP_REMOTE_ENABLED=true` (default `false`). Dev/CI
+install `.[dev,native-oauth]` so `scripts/verify.sh` and `pip-audit` cover
+the pinned dependencies. See [docs/oauth-server.md](docs/oauth-server.md).
 
 ## Quick start
 
@@ -106,6 +109,26 @@ answers 404 before any cookie/CSRF check on server/web or authenticated
 desktop, and 403 on open desktop with a currently valid session/refresh
 cookie; `shell/exchange` arms only shell/marker and never mints a
 session.
+
+### Native-device / MCP OAuth server (ADR-0088, opt-in)
+
+`nx_auth.mcp_oauth` is a separate authorization server for MCP clients,
+not the provider-delegation client above. `mount_mcp_oauth(app,
+service=service)` is the only supported mount path: it mounts nothing
+unless remote is explicitly enabled (`MCP_REMOTE_ENABLED=false` by default)
+and the epoch/revocation/replay stores are ready. `build_oauth_router` is
+fail-closed too (it requires `remote_enabled=True` and checks
+`service.check_ready()`); `mcp_oauth_route_rules()` defaults to remote
+disabled. The mounted surface serves RFC 8414/9728 metadata (including
+path-inserted `/.well-known/oauth-protected-resource/api/v1/mcp-server`),
+exact `127.0.0.1`/`[::1]` loopback PKCE S256 authorization code + RFC 8628
+device grant, session+CSRF+step-up `TOOL_CONNECTOR` consent at
+`/api/v1/oauth/consent`, opaque rotating refresh families,
+`mcp_access` ES256 JWTs with a separate `McpSigningKeys`/public-only JWKS,
+and atomic replay/epoch/revocation/restore protocols. Allowlisted clients
+with optional guarded CIMD hooks, DCR off; DPoP is a default-off
+ES256-only decision layer (no `pydpop`). See
+[docs/oauth-server.md](docs/oauth-server.md).
 
 ### Instance modes (the no-bypass rule)
 
@@ -257,6 +280,7 @@ disagreement):
 | §8 opaque credentials — PAT/feed/capture, hash at rest | `opaque.py` | [opaque-credentials.md](docs/opaque-credentials.md) |
 | §8/§17 secret slots — store + resolver | `secrets.py` | [secrets.md](docs/secrets.md) |
 | §3/§12 provider-delegation OAuth | `oauth.py` | [oauth.md](docs/oauth.md) |
+| ADR-0088 native-device/MCP OAuth AS | `mcp_oauth/` | [oauth-server.md](docs/oauth-server.md) |
 | §9 user-client (Bearer) class | `deps.py`, `enforcement.py` | [enforcement.md](docs/enforcement.md) |
 | §10 cookies, CSRF, WS | `cookies.py`, `enforcement.py` | [tokens-and-cookies.md](docs/tokens-and-cookies.md), [enforcement.md](docs/enforcement.md) |
 | §11 shell gate | `shell.py`, `dim.py`, `route_classes.py` | [desktop-mode.md](docs/desktop-mode.md) |
@@ -278,6 +302,7 @@ Detailed docs live in [`docs/`](docs/README.md):
 - [desktop-mode.md](docs/desktop-mode.md) — DIM, cookie shell gate, one-time bootstrap, route classes
 - [security.md](docs/security.md) — passwords, lockout, rate limits, audit, threat model
 - [oauth.md](docs/oauth.md) — provider-delegation OAuth: PKCE, bind-state law, refresh, custody
+- [oauth-server.md](docs/oauth-server.md) — native-device/MCP OAuth server: metadata, PKCE/device, keys/JWKS, stores/restore, DPoP default-off
 - [secrets.md](docs/secrets.md) — secret store + resolver: backends, precedence, sealed values, adoption
 - [opaque-credentials.md](docs/opaque-credentials.md) — opaque credentials: format, prefix, hash at rest, parse strictness
 - [testing.md](docs/testing.md) — the test kit, `CONTRACT_CASES`, drift gates
