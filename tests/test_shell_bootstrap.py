@@ -668,3 +668,189 @@ def test_kernel_clear_all_cookies_helper_and_shell_set_helper() -> None:
     clear_all_cookies(response, config)
     assert f"del:{names.shell}" in response.cookies
     assert f"del:{names.access}" in response.cookies
+
+
+def test_mcp_clients_exchange_rejects_session_cookies_fail_closed() -> None:
+    app = _desktop_app(auth_mode="authenticated")
+
+    @app.post("/api/v1/me/mcp-clients/exchange")
+    def mcp_exchange() -> dict[str, str]:
+        return {"paired": "ok"}
+
+    with _loopback_client(app) as client:
+        registered = _login_desktop(client)
+        assert registered.status_code == 201
+        # access session cookie present, even with CSRF echo -> 403
+        denied = client.post(
+            "/api/v1/me/mcp-clients/exchange",
+            json={"code": "any"},
+            headers={
+                "Origin": LOOPBACK,
+                "X-CSRF-Token": client.cookies.get("nx_csrf", ""),
+            },
+        )
+        assert denied.status_code == 403
+        # access + no CSRF -> still 403
+        assert (
+            client.post(
+                "/api/v1/me/mcp-clients/exchange",
+                json={"code": "any"},
+                headers={"Origin": LOOPBACK},
+            ).status_code
+            == 403
+        )
+        # refresh cookie alone also refused
+        client.cookies.clear()
+        client.cookies.set("nx_refresh", "stale-refresh")
+        assert (
+            client.post(
+                "/api/v1/me/mcp-clients/exchange",
+                json={"code": "any"},
+                headers={"Origin": LOOPBACK},
+            ).status_code
+            == 403
+        )
+        # no-session code-proof branch reaches the product handler
+        client.cookies.clear()
+        allowed = client.post(
+            "/api/v1/me/mcp-clients/exchange",
+            json={"code": "any"},
+            headers={"Origin": LOOPBACK},
+        )
+        assert allowed.status_code == 200, allowed.text
+
+
+def test_shell_exchange_invalid_session_cookie_with_csrf_is_403() -> None:
+    app = _desktop_app(auth_mode="open")
+    with _loopback_client(app) as client:
+        client.cookies.set("nx_access", "invalid-session")
+        client.cookies.set("nx_csrf", "proof")
+        denied = client.post(
+            "/api/v1/shell/exchange",
+            json={"code": issue_shell_code(app)},
+            headers={"Origin": LOOPBACK, "X-CSRF-Token": "proof"},
+        )
+        assert denied.status_code == 403
+        assert client.cookies.get("nx_access") == "invalid-session"
+
+
+def test_shell_exchange_absent_in_shell_less_desktop_mode() -> None:
+    app = make_test_app(auth_mode="open", identity_mode="desktop")
+    with _loopback_client(app) as client:
+        code = issue_shell_code(app)
+        response = client.post(
+            "/api/v1/shell/exchange",
+            json={"code": code},
+            headers={"Origin": LOOPBACK},
+        )
+        assert response.status_code == 404
+        assert client.cookies.get("nx_shell") is None
+        # the shell-less desktop exchange endpoint still works with the code
+        exchanged = _json_post(
+            client, "/api/v1/auth/desktop/exchange", code, Origin=LOOPBACK
+        )
+        assert exchanged.status_code == 200
+
+
+def test_desktop_exchange_clears_stale_cookies_on_error_and_valid_plus_stale() -> None:
+    open_app = make_test_app(auth_mode="open", identity_mode="desktop")
+    with _loopback_client(open_app) as client:
+        # stale cookie + cross-origin scope error still clears the stale jar
+        client.cookies.set("nx_access", "stale-access")
+        client.cookies.set("nx_refresh", "stale-refresh")
+        denied = _json_post(
+            client,
+            "/api/v1/auth/desktop/exchange",
+            "code",
+            Origin="https://evil.example",
+        )
+        assert denied.status_code == 403
+        cleared = denied.headers.get_list("set-cookie")
+        assert any(
+            line.startswith("nx_access=") and "max-age=0" in line.lower()
+            for line in cleared
+        )
+        assert any(
+            line.startswith("nx_refresh=") and "max-age=0" in line.lower()
+            for line in cleared
+        )
+        # stale cookie + non-JSON content type (415) also clears
+        client.cookies.clear()
+        client.cookies.set("nx_access", "stale-access")
+        non_json = client.post(
+            "/api/v1/auth/desktop/exchange",
+            data="x",
+            headers={"Content-Type": "text/plain", "Origin": LOOPBACK},
+        )
+        assert non_json.status_code == 415
+        assert any(
+            line.startswith("nx_access=") and "max-age=0" in line.lower()
+            for line in non_json.headers.get_list("set-cookie")
+        )
+        # valid access cookie + stale refresh cookie -> 403; stale cleared,
+        # valid access cookie untouched
+        client.cookies.clear()
+        first = _json_post(
+            client, "/api/v1/auth/desktop/exchange", issue_shell_code(open_app), Origin=LOOPBACK
+        )
+        assert first.status_code == 200
+        access_before = client.cookies.get("nx_access")
+        client.cookies.set("nx_refresh", "stale-refresh")
+        valid_plus_stale = _json_post(
+            client, "/api/v1/auth/desktop/exchange", issue_shell_code(open_app), Origin=LOOPBACK
+        )
+        assert valid_plus_stale.status_code == 403
+        clears = valid_plus_stale.headers.get_list("set-cookie")
+        assert any(
+            line.startswith("nx_refresh=") and "max-age=0" in line.lower()
+            for line in clears
+        )
+        assert not any(
+            line.startswith("nx_access=") and "max-age=0" in line.lower()
+            for line in clears
+        )
+        assert client.cookies.get("nx_access") == access_before
+
+
+def test_desktop_csp_marker_bound_to_live_session_and_logout() -> None:
+    app = _desktop_app(auth_mode="authenticated")
+
+    @app.get("/doc")
+    def doc() -> dict[str, str]:
+        return {"doc": "ok"}
+
+    app.add_middleware(
+        SecurityHeadersMiddleware,
+        policy=HeaderPolicy(desktop_csp=desktop_csp(), marker_cookie="nx_desktop_csp"),
+        desktop_marker=app.state.auth.desktop_csp_marker_valid,
+    )
+    with _loopback_client(app) as client:
+        registered = _login_desktop(client)
+        assert registered.status_code == 201
+        marker = client.cookies.get("nx_desktop_csp")
+        assert marker
+        assert client.get("/doc").headers["content-security-policy"] == desktop_csp()
+        # logout clears and rotates the marker: a retained marker is strict web CSP
+        out = client.post(
+            "/api/v1/auth/logout",
+            headers={"Origin": LOOPBACK, **csrf_headers(client)},
+        )
+        assert out.status_code == 200
+        client.cookies.clear()
+        client.cookies.set("nx_desktop_csp", marker)
+        assert client.get("/doc").headers["content-security-policy"] == web_csp()
+        # session expiry (ver bump) invalidates the live-session binding too
+        client.cookies.clear()
+        login = client.post(
+            "/api/v1/auth/login",
+            json={"email": EMAIL, "password": PASSWORD},
+            headers={"Origin": LOOPBACK},
+        )
+        assert login.status_code == 200
+        live_marker = client.cookies.get("nx_desktop_csp")
+        assert live_marker and live_marker != marker
+        assert client.get("/doc").headers["content-security-policy"] == desktop_csp()
+        user = app.state.auth.users.get_by_email(EMAIL)
+        assert user is not None
+        app.state.auth.users.bump_token_version(user.id)
+        assert client.get("/doc").headers["content-security-policy"] == web_csp()

@@ -89,7 +89,7 @@ def _respond(
     set_session_cookies(
         response, kit.config, access_token=access, refresh_token=refresh, csrf_token=csrf
     )
-    arm_shell_response(request, response, kit)
+    arm_shell_response(request, response, kit, session_token=access)
     return response
 
 
@@ -294,7 +294,7 @@ def refresh(request: Request) -> JSONResponse:
         refresh_token=refresh_token,
         csrf_token=new_csrf_token(),
     )
-    arm_shell_response(request, response, kit)
+    arm_shell_response(request, response, kit, session_token=access_token)
     kit.record(actor=user.id, action="auth.refresh", resource=family_id)
     return response
 
@@ -307,6 +307,7 @@ def logout(request: Request, principal: Principal = Depends(get_current_user)) -
     kit.record(actor=principal.user_id, action="auth.logout", resource=principal.user_id)
     response = JSONResponse(status_code=200, content={"detail": "Signed out"})
     clear_all_cookies(response, kit.config)
+    kit.shell_bootstrap.rotate_session_marker()
     return response
 
 
@@ -320,6 +321,7 @@ def logout_all(request: Request, principal: Principal = Depends(get_current_user
         status_code=200, content={"detail": "Signed out everywhere", "revoked": revoked}
     )
     clear_all_cookies(response, kit.config)
+    kit.shell_bootstrap.rotate_session_marker()
     return response
 
 

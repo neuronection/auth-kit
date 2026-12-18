@@ -17,7 +17,7 @@ from nx_auth.instance import InstanceState, read_state
 from nx_auth.keys import KeyRing
 from nx_auth.protocols import EmailAlreadyExists, ProfileStore, UserRecord
 from nx_auth.ratelimit import RateLimiter
-from nx_auth.route_classes import RouteClassifier, build_classifier
+from nx_auth.route_classes import RouteClassifier, build_classifier, normalize_path
 from nx_auth.shell import ShellBootstrapStore, ShellGateMiddleware
 
 if TYPE_CHECKING:
@@ -64,6 +64,22 @@ class AuthKit:
     def issue_shell_code(self) -> str:
         """Mint a one-time shell bootstrap code for `js_api`."""
         return self.shell_bootstrap.issue_code()
+
+    def desktop_csp_marker_valid(self, marker: str | None) -> bool:
+        """Desktop CSP marker predicate bound to the live boot/session.
+
+        A retained marker from a logged-out or expired session fails: the
+        marker value must match the current rotated value and any bound
+        session token must still authenticate.
+        """
+        if not self.shell_bootstrap.validate_marker_cookie(marker):
+            return False
+        session_token = self.shell_bootstrap.marker_session_token
+        if session_token is None:
+            return True
+        from nx_auth.deps import authenticate_session
+
+        return authenticate_session(self, session_token) is not None
 
     @property
     def state(self) -> InstanceState:
@@ -270,7 +286,13 @@ def _default_route_rules(config: AuthConfig) -> list[dict[str, Any]]:
     `/api` session catch-all."""
     rules: list[dict[str, Any]] = []
     for prefix in config.auth_exempt_prefixes:
-        rules.append({"match": "prefix", "path": prefix, "route_class": "public"})
+        rules.append(
+            {
+                "match": "prefix",
+                "path": normalize_path(prefix),
+                "route_class": "public",
+            }
+        )
     rules.extend(
         [
             {

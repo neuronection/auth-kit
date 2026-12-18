@@ -3,6 +3,8 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from nx_auth.cookies import (
+    auth_cookie_names,
+    clear_present_session_cookie_headers,
     cookie_names,
     parse_cookies,
     session_cookie_names,
@@ -18,11 +20,12 @@ from nx_auth.route_classes import (
 )
 from nx_auth.shell import (
     BootstrapError,
+    exchange_cookie_state,
     header_map,
+    header_values,
     validate_exchange_scope,
     validate_refresh_origin,
 )
-from nx_auth.tokens import TokenError, TokenKind, family_id_of, now_utc, verify_token
 
 if TYPE_CHECKING:
     from nx_auth.install import AuthKit
@@ -73,24 +76,6 @@ def _unverified_kind(token: str) -> str | None:
     return None
 
 
-def _valid_refresh_cookie(kit: AuthKit, token: str | None) -> bool:
-    if not token:
-        return False
-    try:
-        claims = verify_token(kit.ring, kit.config, kind=TokenKind.REFRESH, token=token)
-        family_id = family_id_of(claims)
-    except (TokenError, ValueError):
-        return False
-    user = kit.users.get(str(claims["sub"]))
-    if user is None or not user.is_active or user.token_version != int(claims["ver"]):
-        return False
-    family = kit.sessions.get(family_id)
-    if family is None or family.user_id != user.id or family.revoked_at is not None:
-        return False
-    now = now_utc()
-    return not (now >= family.absolute_expires_at or now >= family.expires_at)
-
-
 class RouteClassMiddleware:
     """Normalize/classify every request and enforce closed route-class rules.
 
@@ -109,6 +94,14 @@ class RouteClassMiddleware:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
+        for duplicate_name in ("authorization", "cookie", "origin"):
+            if len(header_values(scope, duplicate_name)) > 1:
+                await _respond_json(
+                    send,
+                    400,
+                    f"duplicate {duplicate_name.title()} header",
+                )
+                return
         raw_path = scope.get("raw_path")
         try:
             normalized = validate_request_path(scope.get("path", ""), raw_path)
@@ -169,21 +162,11 @@ class RouteClassMiddleware:
 
         if route_class == "bootstrap":
             if classification.bootstrap_kind == "exchange":
-                if path == "/api/v1/auth/desktop/exchange":
-                    if (
-                        kit.config.identity_mode != "desktop"
-                        or not can_accept_local_boot(kit.state)
-                    ):
-                        await _respond_json(
-                            send,
-                            404,
-                            "Not found",
-                            extra_headers=[(b"cache-control", b"no-store")],
-                        )
-                        return True
-                elif (
-                    path == "/api/v1/shell/exchange"
-                    and kit.config.identity_mode != "desktop"
+                desktop_exchange = path == "/api/v1/auth/desktop/exchange"
+                shell_exchange = path == "/api/v1/shell/exchange"
+                if desktop_exchange and (
+                    kit.config.identity_mode != "desktop"
+                    or not can_accept_local_boot(kit.state)
                 ):
                     await _respond_json(
                         send,
@@ -192,6 +175,29 @@ class RouteClassMiddleware:
                         extra_headers=[(b"cache-control", b"no-store")],
                     )
                     return True
+                if shell_exchange and (
+                    kit.config.identity_mode != "desktop"
+                    or not getattr(kit, "shell_attached", False)
+                ):
+                    await _respond_json(
+                        send,
+                        404,
+                        "Not found",
+                        extra_headers=[(b"cache-control", b"no-store")],
+                    )
+                    return True
+                access_valid = False
+                refresh_valid = False
+                stale_names: set[str] = set()
+                if desktop_exchange:
+                    access_valid, refresh_valid, stale_names = exchange_cookie_state(
+                        kit, headers.get("cookie")
+                    )
+                clear_headers = (
+                    clear_present_session_cookie_headers(kit.config, stale_names)
+                    if stale_names
+                    else []
+                )
                 try:
                     validate_exchange_scope(scope)
                 except BootstrapError as error:
@@ -199,39 +205,40 @@ class RouteClassMiddleware:
                         send,
                         error.status,
                         error.detail,
-                        extra_headers=[(b"cache-control", b"no-store")],
+                        extra_headers=[
+                            (b"cache-control", b"no-store"),
+                            *clear_headers,
+                        ],
                     )
                     return True
-                if path == "/api/v1/auth/desktop/exchange":
-                    names = cookie_names(kit.config)
-                    cookies = parse_cookies(headers.get("cookie"))
-                    access = cookies.get(names.access) or cookies.get(
-                        f"{kit.config.cookie_prefix}access"
-                    )
-                    refresh = cookies.get(names.refresh)
-                    access_valid = (
-                        authenticate_session(kit, access) is not None
-                        if access
-                        else False
-                    )
-                    refresh_valid = _valid_refresh_cookie(kit, refresh)
+                cookies = parse_cookies(headers.get("cookie"))
+                if path == "/api/v1/me/mcp-clients/exchange":
+                    session_names = session_cookie_names(kit.config)
+                    if any(name in cookies for name in session_names):
+                        await _respond_json(
+                            send,
+                            403,
+                            "session cookies not allowed on pairing exchange",
+                            extra_headers=[(b"cache-control", b"no-store")],
+                        )
+                        return True
+                if shell_exchange and any(
+                    name in cookies for name in session_cookie_names(kit.config)
+                ):
+                    state["nx_bootstrap_session_rearm"] = True
+                if desktop_exchange:
                     if access_valid or refresh_valid:
                         await _respond_json(
                             send,
                             403,
                             "Already authenticated",
-                            extra_headers=[(b"cache-control", b"no-store")],
+                            extra_headers=[
+                                (b"cache-control", b"no-store"),
+                                *clear_headers,
+                            ],
                         )
                         return True
-                    if any(
-                        name in cookies
-                        for name in (
-                            names.access,
-                            f"{kit.config.cookie_prefix}access",
-                            names.refresh,
-                            names.csrf,
-                        )
-                    ):
+                    if stale_names:
                         state["nx_bootstrap_cookie_ignored"] = True
             elif classification.bootstrap_kind == "refresh":
                 try:
@@ -247,8 +254,9 @@ class RouteClassMiddleware:
             return False
 
         if route_class == "machine":
-            if headers.get("cookie"):
-                await _respond_json(send, 403, "cookies not allowed on machine routes")
+            cookies = parse_cookies(headers.get("cookie"))
+            if any(name in cookies for name in auth_cookie_names(kit.config)):
+                await _respond_json(send, 403, "session cookies not allowed on machine routes")
                 return True
             token = _bearer_token(headers)
             if token is None:

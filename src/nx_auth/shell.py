@@ -72,6 +72,8 @@ class ShellBootstrapStore:
         self._lock = threading.Lock()
         self._shell_cookie_value = secrets.token_urlsafe(32)
         self._marker_cookie_value = secrets.token_urlsafe(32)
+        self._marker_session_token: str | None = None
+        self._marker_expires_at: float | None = None
 
     @property
     def shell_token_value(self) -> str:
@@ -79,6 +81,29 @@ class ShellBootstrapStore:
 
     @property
     def marker_token_value(self) -> str:
+        return self._marker_cookie_value
+
+    @property
+    def marker_session_token(self) -> str | None:
+        return self._marker_session_token
+
+    def rotate_session_marker(
+        self,
+        *,
+        session_token: str | None = None,
+        ttl_seconds: float | None = None,
+    ) -> str:
+        """Rotate the desktop CSP marker (session issuance/refresh/logout).
+
+        When ``session_token`` is given the kit's marker predicate also
+        requires that session to still authenticate, so a retained marker
+        after logout/session expiry keeps the strict web CSP.
+        """
+        self._marker_cookie_value = secrets.token_urlsafe(32)
+        self._marker_session_token = session_token
+        self._marker_expires_at = (
+            self._clock() + ttl_seconds if ttl_seconds is not None else None
+        )
         return self._marker_cookie_value
 
     @staticmethod
@@ -116,6 +141,8 @@ class ShellBootstrapStore:
     def validate_marker_cookie(self, value: str | None) -> bool:
         if not value:
             return False
+        if self._marker_expires_at is not None and self._clock() >= self._marker_expires_at:
+            return False
         return hmac.compare_digest(value, self._marker_cookie_value)
 
     def rotate_boot(self) -> None:
@@ -123,6 +150,8 @@ class ShellBootstrapStore:
         self.boot_id = secrets.token_urlsafe(16)
         self._shell_cookie_value = secrets.token_urlsafe(32)
         self._marker_cookie_value = secrets.token_urlsafe(32)
+        self._marker_session_token = None
+        self._marker_expires_at = None
         with self._lock:
             self._codes.clear()
 
@@ -308,6 +337,67 @@ def validate_refresh_origin(scope: Mapping[str, Any], config: AuthConfig) -> Non
         raise BootstrapError(403, "browser refresh requires same-origin Origin")
 
 
+def exchange_cookie_state(
+    kit: Any, cookie_header: str | None
+) -> tuple[bool, bool, set[str]]:
+    """Compute ``(access_valid, refresh_valid, stale_auth_names)``.
+
+    Returns the names of auth/session cookies that are present but not a
+    currently valid session/refresh credential, so exchange paths can clear
+    stale jars while leaving valid auth cookies untouched (valid+stale combo).
+    """
+    from nx_auth.cookies import auth_cookie_names
+    from nx_auth.deps import authenticate_session
+    from nx_auth.tokens import (
+        TokenError,
+        TokenKind,
+        family_id_of,
+        now_utc,
+        verify_token,
+    )
+
+    names = cookie_names(kit.config)
+    cookies = parse_cookies(cookie_header)
+    present = {name for name in auth_cookie_names(kit.config) if name in cookies}
+    access_token = cookies.get(names.access)
+    access_valid = (
+        authenticate_session(kit, access_token) is not None
+        if access_token
+        else False
+    )
+    refresh_valid = False
+    refresh_token = cookies.get(names.refresh)
+    if refresh_token:
+        try:
+            claims = verify_token(
+                kit.ring, kit.config, kind=TokenKind.REFRESH, token=refresh_token
+            )
+            family_id = family_id_of(claims)
+            user = kit.users.get(str(claims["sub"]))
+            family = kit.sessions.get(family_id)
+            now = now_utc()
+            refresh_valid = bool(
+                user is not None
+                and user.is_active
+                and user.token_version == int(claims["ver"])
+                and family is not None
+                and family.user_id == user.id
+                and family.revoked_at is None
+                and now < family.absolute_expires_at
+                and now < family.expires_at
+            )
+        except (TokenError, ValueError):
+            refresh_valid = False
+    valid_names: set[str] = set()
+    if access_valid:
+        valid_names.add(names.access)
+        if names.csrf in cookies:
+            valid_names.add(names.csrf)
+    if refresh_valid:
+        valid_names.add(names.refresh)
+    return access_valid, refresh_valid, present - valid_names
+
+
 def parse_exchange_code_body(body: bytes) -> str:
     """Parse the JSON ``{code}`` exchange proof (body only)."""
     try:
@@ -386,7 +476,13 @@ def validate_shell_arming_origin(request: Request, kit: Any) -> None:
         raise HTTPException(status_code=error.status, detail=error.detail) from error
 
 
-def arm_shell_response(request: Request, response: Any, kit: Any) -> None:
+def arm_shell_response(
+    request: Request,
+    response: Any,
+    kit: Any,
+    *,
+    session_token: str | None = None,
+) -> None:
     """Arm shell+marker on a session response in desktop shell-attached mode."""
     if not getattr(kit, "shell_attached", False):
         return
@@ -395,6 +491,10 @@ def arm_shell_response(request: Request, response: Any, kit: Any) -> None:
     except BootstrapError as error:
         raise HTTPException(status_code=error.status, detail=error.detail) from error
     store: ShellBootstrapStore = kit.shell_bootstrap
+    store.rotate_session_marker(
+        session_token=session_token,
+        ttl_seconds=float(kit.config.access_ttl_seconds),
+    )
     set_shell_cookies(
         response,
         kit.config,
@@ -494,6 +594,10 @@ class ShellGateMiddleware:
         stale_marker = marker_present and not marker_valid
         arm_browser = _system_browser_open_arm_eligible(scope, kit)
         enabled = bool(getattr(kit, "shell_attached", False))
+        if arm_browser:
+            store.rotate_session_marker(
+                ttl_seconds=float(config.access_ttl_seconds)
+            )
 
         if enabled and self._shell_required(scope) and not shell_valid:
             body = b'{"detail":"invalid shell session"}'
@@ -544,7 +648,9 @@ async def shell_exchange(request: Request) -> JSONResponse:
     cookie must also prove a valid session plus the CSRF echo.
     """
     kit: Any = request.app.state.auth
-    if kit.config.identity_mode != "desktop":
+    if kit.config.identity_mode != "desktop" or not getattr(
+        kit, "shell_attached", False
+    ):
         raise HTTPException(status_code=404, detail="Not found")
     try:
         validate_exchange_scope(request.scope)
@@ -563,11 +669,13 @@ async def shell_exchange(request: Request) -> JSONResponse:
             names.refresh,
         )
     )
+    rearm_session_token: str | None = None
     if session_cookie_present:
         token = cookies.get(names.access) or cookies.get(f"{kit.config.cookie_prefix}access")
         principal = authenticate_session(kit, token) if token else None
         if principal is None:
             raise HTTPException(status_code=403, detail="invalid session for shell re-arm")
+        rearm_session_token = token
         csrf_cookie = cookies.get(names.csrf, "")
         presented = request.headers.get("x-csrf-token", "")
         if (
@@ -588,6 +696,10 @@ async def shell_exchange(request: Request) -> JSONResponse:
         content={"detail": "Shell armed"},
         headers={"Cache-Control": "no-store"},
     )
+    store.rotate_session_marker(
+        session_token=rearm_session_token,
+        ttl_seconds=float(kit.config.access_ttl_seconds),
+    )
     set_shell_cookies(
         response,
         kit.config,
@@ -604,6 +716,7 @@ __all__ = [
     "ShellGateMiddleware",
     "arm_shell_response",
     "clear_shell_cookies",
+    "exchange_cookie_state",
     "generate_shell_secret",
     "header_map",
     "header_values",

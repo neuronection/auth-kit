@@ -22,14 +22,29 @@ CONTRACTS_DIR = Path(__file__).with_name("contracts")
 CONTRACT_FILENAME = "api-route-classes.json"
 
 _HTTP_METHODS = frozenset(
-    {"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "TRACE", "CONNECT"}
+    {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "TRACE"}
 )
+_EXTRACTION_WILDCARD_METHOD = "*"
 _TRUTHY_NORMALIZATION_FLAGS = (
     "reject_dot_segments",
     "reject_duplicate_slashes",
     "reject_control_characters",
     "reject_nul",
 )
+# Canonical schema guards used ONLY to reject an altered/malformed vendored
+# contract at import.  The runtime vocabulary/order is always read from the
+# loaded JSON (`CLASSES`, `PRECEDENCE`, ... below); these tuples are the
+# schema's closed values, not a parallel classifier configuration.
+_SCHEMA_CLASSES = ("session", "machine", "management", "public", "bootstrap")
+_SCHEMA_BOOTSTRAP_KINDS = ("exchange", "refresh")
+_SCHEMA_PRECEDENCE = ("exact", "prefix", "mount")
+_SCHEMA_ENCODED_SEPARATORS = ("%2f", "%5c")
+_SCHEMA_EXCHANGE_PATHS = (
+    "/api/v1/auth/desktop/exchange",
+    "/api/v1/shell/exchange",
+    "/api/v1/me/mcp-clients/exchange",
+)
+_SCHEMA_REFRESH_PATHS = ("/api/v1/auth/refresh",)
 
 
 class RouteClassError(ValueError):
@@ -65,26 +80,19 @@ def validate_contract(data: object) -> dict[str, Any]:
 
     classes = data["classes"]
     _require(
-        isinstance(classes, list)
-        and len(classes) == 5
-        and all(isinstance(item, str) and item for item in classes),
-        "classes must be the closed five-value list",
+        isinstance(classes, list) and classes == list(_SCHEMA_CLASSES),
+        "classes must match the closed canonical list/order",
     )
-    _require(len(set(classes)) == len(classes), "classes must be unique")
     kinds = data["bootstrap_kinds"]
     _require(
-        isinstance(kinds, list)
-        and len(kinds) == 2
-        and all(isinstance(item, str) and item for item in kinds),
-        "bootstrap_kinds must be the closed two-value list",
+        isinstance(kinds, list) and kinds == list(_SCHEMA_BOOTSTRAP_KINDS),
+        "bootstrap_kinds must match the closed canonical list/order",
     )
-    _require(len(set(kinds)) == len(kinds), "bootstrap_kinds must be unique")
     precedence = data["precedence"]
     _require(
-        isinstance(precedence, list) and len(precedence) == 3,
-        "precedence must declare exact/prefix/mount",
+        isinstance(precedence, list) and precedence == list(_SCHEMA_PRECEDENCE),
+        "precedence must match the canonical exact/prefix/mount order",
     )
-    _require(set(precedence) == {"exact", "prefix", "mount"}, "invalid precedence")
     norm = data["normalization"]
     _require(isinstance(norm, dict), "normalization must be an object")
     for key in (
@@ -100,54 +108,55 @@ def validate_contract(data: object) -> dict[str, Any]:
         "catch_all",
     ):
         _require(key in norm, f"normalization missing {key!r}")
-    _require(isinstance(norm["reject_status"], int), "reject_status must be int")
+    _require(norm["reject_status"] == 400, "reject_status must be 400")
     separators = norm["encoded_separators"]
-    _require(isinstance(separators, list), "encoded_separators must be a list")
-    assert isinstance(separators, list)
     _require(
-        bool(separators)
-        and all(isinstance(item, str) and item.startswith("%") for item in separators),
-        "encoded_separators must be a list of encoded separators",
+        isinstance(separators, list)
+        and separators == list(_SCHEMA_ENCODED_SEPARATORS),
+        "encoded_separators must match the canonical list",
     )
     for flag in _TRUTHY_NORMALIZATION_FLAGS:
-        _require(isinstance(norm[flag], bool), f"normalization {flag} must be bool")
+        _require(norm[flag] is True, f"normalization {flag} must be true")
     _require(norm["trailing_slash"] == "strip-one-non-root", "unknown trailing_slash")
     _require(norm["method_varies_class"] is False, "method_varies_class must be false")
     _require(
-        isinstance(norm["unknown_method_status"], int),
-        "unknown_method_status must be int",
+        norm["unknown_method_status"] == 405,
+        "unknown_method_status must be 405",
     )
     catch_all = norm["catch_all"]
     _require(isinstance(catch_all, dict), "catch_all must be an object")
-    _require(catch_all.get("class") in classes, "catch_all class must be declared")
     _require(
-        isinstance(catch_all.get("fail_closed_status"), int),
-        "catch_all fail_closed_status must be int",
+        catch_all.get("class") == "session"
+        and catch_all.get("fail_closed_status") == 401,
+        "catch_all must be the fail-closed session/401 shape",
     )
     bootstrap_class = "bootstrap"
-    if bootstrap_class in classes:
-        rules = data["bootstrap_rules"]
-        _require(isinstance(rules, dict), "bootstrap_rules must be an object")
-        _require(set(rules) == set(kinds), "bootstrap_rules must match bootstrap_kinds")
-        for kind, rule in rules.items():
-            _require(isinstance(rule, dict), f"bootstrap_rules.{kind} must be an object")
-            _require(
-                isinstance(rule.get("methods"), list) and rule["methods"],
-                f"bootstrap_rules.{kind}.methods must be a list",
-            )
-            _require(
-                isinstance(rule.get("exact_paths"), list) and rule["exact_paths"],
-                f"bootstrap_rules.{kind}.exact_paths must be a list",
-            )
-            _require(rule.get("session_authority") is False, "bootstrap session_authority")
+    _require(bootstrap_class in classes, "contract must declare bootstrap")
+    rules = data["bootstrap_rules"]
+    _require(isinstance(rules, dict), "bootstrap_rules must be an object")
+    _require(set(rules) == set(kinds), "bootstrap_rules must match bootstrap_kinds")
+    for kind, rule in rules.items():
+        _require(isinstance(rule, dict), f"bootstrap_rules.{kind} must be an object")
+        _require(
+            rule.get("methods") == ["POST"],
+            f"bootstrap_rules.{kind}.methods must be ['POST']",
+        )
+        expected_paths = (
+            list(_SCHEMA_EXCHANGE_PATHS)
+            if kind == "exchange"
+            else list(_SCHEMA_REFRESH_PATHS)
+        )
+        _require(
+            rule.get("exact_paths") == expected_paths,
+            f"bootstrap_rules.{kind}.exact_paths must match the canonical paths",
+        )
+        _require(rule.get("session_authority") is False, "bootstrap session_authority")
     meta = data["shell_exempt_metadata"]
     _require(isinstance(meta, dict), "shell_exempt_metadata must be an object")
     allowed = meta.get("allowed_classes")
-    _require(isinstance(allowed, list), "allowed_classes must be a list")
-    assert isinstance(allowed, list)
     _require(
-        bool(allowed) and all(item in classes for item in allowed),
-        "shell_exempt_metadata.allowed_classes must reference declared classes",
+        isinstance(allowed, list) and allowed == ["session"],
+        "shell_exempt_metadata.allowed_classes must be ['session']",
     )
     return data
 
@@ -232,6 +241,8 @@ def normalize_path(path: str) -> str:
     for pattern in _ENCODED_SEPARATOR_PATTERNS:
         if pattern.search(lowered):
             raise RouteClassError("normalization", int(NORMALIZATION["reject_status"]))
+    if "\\" in path:
+        raise RouteClassError("normalization", int(NORMALIZATION["reject_status"]))
     if NORMALIZATION["reject_dot_segments"]:
         if _ENCODED_DOT_RE.search(lowered):
             raise RouteClassError("normalization", int(NORMALIZATION["reject_status"]))
@@ -261,6 +272,8 @@ def validate_request_path(path: str, raw_path: bytes | str | None = None) -> str
         for pattern in _ENCODED_SEPARATOR_PATTERNS:
             if pattern.search(lowered):
                 raise RouteClassError("normalization", int(NORMALIZATION["reject_status"]))
+        if "\\" in raw_text:
+            raise RouteClassError("normalization", int(NORMALIZATION["reject_status"]))
         if NORMALIZATION["reject_dot_segments"] and _ENCODED_DOT_RE.search(lowered):
             raise RouteClassError("normalization", int(NORMALIZATION["reject_status"]))
     return normalize_path(path)
@@ -321,6 +334,12 @@ def _rule_from_mapping(rule: Mapping[str, Any]) -> RouteRule:
         raise RouteClassError(
             "normalization", error.status, f"invalid rule path {raw_path!r}"
         ) from error
+    if path != raw_path:
+        raise RouteClassError(
+            "normalization",
+            int(NORMALIZATION["reject_status"]),
+            f"rule path must be normalized (got {raw_path!r})",
+        )
     assert isinstance(route_class, str)
     assert isinstance(match, str)
     bootstrap_kind = rule.get("bootstrap_kind")
@@ -328,14 +347,19 @@ def _rule_from_mapping(rule: Mapping[str, Any]) -> RouteRule:
         raise RouteClassError("invalid_bootstrap_kind", detail="bootstrap_kind on non-bootstrap")
     if route_class == "bootstrap":
         bootstrap_kind = _validate_bootstrap(rule, match, path)
-    catch_all = bool(rule.get("catch_all", False))
+    raw_catch_all = rule.get("catch_all")
+    if raw_catch_all is not None and not isinstance(raw_catch_all, bool):
+        raise RouteClassError("invalid_catch_all", detail="catch_all must be boolean")
+    catch_all = raw_catch_all is True
     if catch_all:
-        if match != "prefix":
-            raise RouteClassError("invalid_catch_all", detail="catch-all must be a prefix")
-        if route_class != NORMALIZATION["catch_all"]["class"]:
+        if (
+            match != "prefix"
+            or path != "/api"
+            or route_class != NORMALIZATION["catch_all"]["class"]
+        ):
             raise RouteClassError(
                 "invalid_catch_all",
-                detail="catch-all must use the fail-closed class",
+                detail="catch-all must be prefix /api with the fail-closed class",
             )
         if bootstrap_kind is not None or rule.get("shell_exempt"):
             raise RouteClassError("invalid_catch_all", detail="catch-all carries markers")
@@ -412,6 +436,19 @@ class RouteClassifier:
             seen[key] = rule
             parsed.append(rule)
         self._rules: tuple[RouteRule, ...] = tuple(parsed)
+        root_mounts = [r for r in parsed if r.match == "mount" and r.path == "/"]
+        if root_mounts:
+            covers_api = any(
+                r.catch_all and r.match == "prefix" and _segment_match("/api", r.path)
+                for r in parsed
+            )
+            if not covers_api:
+                raise RouteClassError(
+                    "invalid_root_mount",
+                    detail=(
+                        "root mount '/' requires a fail-closed /api catch-all rule"
+                    ),
+                )
         self._exact: dict[str, RouteRule] = {
             r.path: r for r in parsed if r.match == "exact"
         }
@@ -440,7 +477,7 @@ class RouteClassifier:
                     status=int(NORMALIZATION["unknown_method_status"]),
                     detail="bootstrap method not allowed",
                 )
-        elif uppercase not in _HTTP_METHODS:
+        elif uppercase not in _HTTP_METHODS and uppercase != _EXTRACTION_WILDCARD_METHOD:
             raise RouteClassError(
                 "unknown_method",
                 status=int(NORMALIZATION["unknown_method_status"]),
@@ -477,6 +514,11 @@ class RouteClassifier:
             return self._classification_from(best, source="catch_all")
         root_mounts = [r for r in self._mounts if r.path == "/"]
         if root_mounts:
+            # The SPA root mount is public static/documents — it must never
+            # absorb API space.  /api catch-all rules were tried above; an
+            # unmatched /api path stays unclassified ⇒ fail closed (401).
+            if path == "/api" or path.startswith("/api/"):
+                raise RouteClassError("unclassified", detail=f"unclassified route {path}")
             return self._classification_from(root_mounts[0], source="mount")
         raise RouteClassError("unclassified", detail=f"unclassified route {path}")
 

@@ -1,3 +1,6 @@
+import asyncio
+from typing import Any
+
 import pytest
 from fastapi import Depends
 from fastapi.testclient import TestClient
@@ -295,7 +298,7 @@ def test_machine_and_management_credential_routes() -> None:
         )
         assert ok.status_code == 200
         assert ok.json() == {"machine": "ok"}
-        # machine: any cookie/mixed is 403
+        # machine: auth/session cookies or mixed credentials are 403
         assert (
             client.get(
                 "/api/v1/mcp-server/ping",
@@ -306,6 +309,15 @@ def test_machine_and_management_credential_routes() -> None:
             ).status_code
             == 403
         )
+        # boot shell/marker cookies do NOT block a verified machine client
+        desktop_cookies = client.get(
+            "/api/v1/mcp-server/ping",
+            headers={
+                "Authorization": "Bearer machine-token",
+                "Cookie": "nx_shell=boot; nx_desktop_csp=marker",
+            },
+        )
+        assert desktop_cookies.status_code == 200
         # session JWT (browser session credential) on machine -> 403
         registered = client.post(
             "/api/v1/auth/register",
@@ -390,3 +402,89 @@ def test_route_rules_validation_rejects_bootstrap_kind_errors() -> None:
                 }
             ]
         )
+
+
+def test_root_mount_without_catch_all_fails_boot_and_with_catchall_api_is_session() -> None:
+    with pytest.raises(RouteClassError) as info:
+        make_test_app(
+            route_rules=[
+                {"match": "mount", "path": "/", "route_class": "public", "static": True}
+            ]
+        )
+    assert info.value.code == "invalid_root_mount"
+    app = make_test_app(
+        route_rules=[
+            {"match": "mount", "path": "/", "route_class": "public", "static": True},
+            {"match": "prefix", "path": "/api", "route_class": "session", "catch_all": True},
+        ]
+    )
+
+    @app.get("/unlisted-spa")
+    def spa_asset() -> dict[str, str]:
+        return {"spa": "ok"}
+
+    with TestClient(app) as client:
+        assert client.get("/unlisted-spa").status_code == 200
+        # unlisted /api path is the fail-closed session class -> 401, never public
+        assert client.get("/api/v1/anything").status_code == 401
+
+
+def test_duplicate_security_headers_fail_closed_400() -> None:
+    app = make_test_app(route_rules=_route_rules())
+
+    @app.get("/api/v1/health")
+    def health() -> dict[str, str]:
+        return {"ok": "1"}
+
+    def _status(headers: list[tuple[bytes, bytes]]) -> int:
+        scope: Any = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "GET",
+            "scheme": "http",
+            "path": "/api/v1/health",
+            "raw_path": b"/api/v1/health",
+            "query_string": b"",
+            "headers": [(b"host", b"testserver"), *headers],
+            "client": ("127.0.0.1", 50000),
+            "server": ("testserver", 80),
+        }
+        messages: list[dict[str, Any]] = []
+
+        async def receive() -> dict[str, Any]:
+            return {"type": "http.request", "body": b""}
+
+        async def send(message: Any) -> None:
+            messages.append(message)
+
+        asyncio.run(app(scope, receive, send))
+        start: Any = next(m for m in messages if m["type"] == "http.response.start")
+        return int(start["status"])
+
+    for name in (b"authorization", b"cookie", b"origin"):
+        assert (
+            _status(
+                [
+                    (name, b"first"),
+                    (name, b"second"),
+                ]
+            )
+            == 400
+        ), name
+    assert _status([]) == 200
+
+
+def test_live_http_mixed_classification_returns_403(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app = make_test_app(route_rules=_route_rules())
+
+    def _mixed(method: str, path: str) -> Any:
+        raise RouteClassError("mixed", detail=f"mixed route class for {path}")
+
+    monkeypatch.setattr(app.state.route_classifier, "classify", _mixed)
+    with TestClient(app) as client:
+        response = client.get("/api/v1/health")
+        assert response.status_code == 403
+        assert response.json()["detail"].startswith("mixed route class")

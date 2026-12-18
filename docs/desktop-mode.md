@@ -46,18 +46,30 @@ bootstrap kinds; no Python duplicates). Products declare
 closed `session | machine | management | public | bootstrap` vocabulary.
 Precedence is exact > longest segment prefix > non-root mount >
 fail-closed `/api` catch-all; malformed/mixed declarations fail boot.
+A root `/` SPA mount requires a fail-closed `/api` catch-all (boot fails
+without it) and never absorbs `/api/*` paths; rule paths must already be
+normalized (a trailing slash/dot segment/backslash is rejected, not
+silently rewritten). The extraction wildcard method `*` is accepted;
+`CONNECT` is not a known method (405).
 
 Runtime order (outermost → innermost):
 `RequestIdMiddleware` (product) → `RouteClassMiddleware` → `ShellGateMiddleware`
 → `CsrfMiddleware` → `SessionAuthMiddleware` → product profile binding →
 router.
 
-- Paths with encoded separators, dot segments, duplicate slashes, control
-  characters or NUL are rejected **400** before any class match; one
-  trailing slash on non-root paths is normalized.
+- Paths with encoded separators, raw/encoded backslashes, dot segments,
+  duplicate slashes, control characters or NUL are rejected **400**
+  before any class match; one trailing slash on non-root paths is
+  normalized. Duplicate `Authorization`/`Cookie`/`Origin` headers are
+  rejected **400**. Rule paths are validated as already-normalized.
+- A `public` root `/` SPA mount requires a `/api` session catch-all
+  (otherwise boot fails) and never matches `/api/*` paths itself; an
+  unmatched `/api` path is unclassified ⇒ fail-closed 401.
 - `machine` routes require a verified scoped machine credential (product
-  `machine_verifier` seam), reject any cookie/session JWT/mixed credential
-  with **403**, and answer 401 + `WWW-Authenticate` when missing/invalid.
+  `machine_verifier` seam), reject session/auth cookies or session
+  JWT/mixed credentials with **403** (boot-bound shell/marker cookies of
+  a shell-attached desktop client are allowed), and answer 401 +
+  `WWW-Authenticate` when missing/invalid.
 - `management` routes are browser-session-only; device/machine Bearer
   credentials and mixed credentials answer **403**.
 - `session` routes reject device/machine tokens with **403**.
@@ -88,22 +100,29 @@ refused, cross-site `Sec-Fetch-Site` refused, rate-limited and
    (`kit.provision_owner()`, no refresh family) and sets session +
    shell + CSP marker cookies atomically.
 
-`POST /api/v1/shell/exchange` arms/refreshes **only** shell + CSP marker
-cookies and never mints, changes or clears a session. Open desktop accepts
-the code proof without a session; any request presenting a session cookie
-must prove a valid session **and** matching `X-CSRF-Token` echo
-(CSRF-exempt only on the no-session code-proof branch). It also arms
-pre-login in authenticated desktop.
+`POST /api/v1/shell/exchange` (desktop shell-attached only; 404 when
+shell-less) arms/refreshes **only** shell + CSP marker cookies and never
+mints, changes or clears a session. Open desktop accepts the code proof
+without a session; any request presenting a session cookie must prove a
+valid session **and** matching `X-CSRF-Token` echo (CSRF-exempt only on
+the no-session code-proof branch). It also arms pre-login in
+authenticated desktop. `/api/v1/me/mcp-clients/exchange` rejects any
+session/auth cookie fail-closed (403); the no-session code-proof branch
+reaches the product handler.
 
 ### Authenticated desktop arming and the system-browser open flow
 
 Login/register/demo/refresh responses in desktop shell-attached mode
 arm/refresh shell + marker alongside session cookies only for a verified
 loopback same-origin request (or absent Origin non-browser); cross-origin
-requests are rejected 403. Logout/logout-all clear session + shell +
-marker. A new process/boot invalidates old codes and cookie values; stale
-shell/marker cookies are cleared on the next response and a stale/missing
-CSP marker keeps the strict web CSP.
+requests are rejected 403. The marker rotates per session issuance/refresh
+and logout/logout-all; pass `app.state.auth.desktop_csp_marker_valid` as
+`SecurityHeadersMiddleware`'s `desktop_marker` predicate so a retained
+marker from a logged-out/expired session yields the strict web CSP.
+Logout/logout-all clear session + shell + marker. A new process/boot
+invalidates old codes and cookie values; stale shell/marker cookies are
+cleared on the next response and a stale/missing CSP marker keeps the
+strict web CSP.
 
 System-browser open flow: a direct top-level loopback navigation
 (`GET /`, `Sec-Fetch-Site: none`, `Sec-Fetch-Mode: navigate`, no Origin,

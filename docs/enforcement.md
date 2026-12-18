@@ -29,17 +29,22 @@ product profile binding → router.
 `contracts/api-route-classes.json` (closed classes, precedence,
 normalization flags, bootstrap kinds). `RouteClassMiddleware`:
 
-1. rejects paths with encoded separators, dot segments, duplicate
-   slashes, control characters or NUL with **400** before any match and
-   normalizes one trailing slash on non-root paths;
+1. rejects paths with encoded separators, raw/encoded backslashes, dot
+   segments, duplicate slashes, control characters or NUL with **400**
+   before any match (duplicate `Authorization`/`Cookie`/`Origin` headers
+   are also 400), requires rule paths already normalized, and normalizes
+   one trailing slash on non-root paths;
 2. classifies exact > longest segment prefix > non-root mount >
    fail-closed `/api` catch-all; mixed/conflicting declarations fail
-   boot; unclassified live routes fail closed;
+   boot; unclassified live routes fail closed; a root `/` SPA mount
+   requires a `/api` session catch-all at boot and never matches
+   `/api/*`;
 3. stashes the class in scope state; `public`/`machine`/`bootstrap` skip
    session auth, only `session`/`management` require a session;
 4. verifies machine credentials (`machine_verifier` seam) and rejects
-   cookies/session JWTs on `machine` (401 when missing/invalid +
-   `WWW-Authenticate`, 403 for cookies/mixed), rejects device/machine
+   session/auth cookies/session JWTs on `machine` (401 when
+   missing/invalid + `WWW-Authenticate`, 403 for session/auth cookies or
+   mixed; boot shell/marker cookies are allowed), rejects device/machine
    Bearer and mixed credentials on `management` (403), and rejects
    device tokens on `session` (403);
 5. enforces the `bootstrap` `exchange` loopback peer+Host, JSON body,

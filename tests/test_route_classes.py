@@ -60,6 +60,36 @@ def test_missing_or_malformed_contract_fails(tmp_path: Path) -> None:
     )
     with pytest.raises(RouteClassError):
         load_contract(missing_class)
+    altered_class_names = tmp_path / "altered-classes.json"
+    altered_class_names.write_text(
+        json.dumps(
+            {**CONTRACT, "classes": ["a", "b", "c", "d", "e"]}
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(RouteClassError):
+        load_contract(altered_class_names)
+    reordered_classes = tmp_path / "reordered-classes.json"
+    reordered_classes.write_text(
+        json.dumps({**CONTRACT, "classes": list(reversed(CONTRACT["classes"]))}),
+        encoding="utf-8",
+    )
+    with pytest.raises(RouteClassError):
+        load_contract(reordered_classes)
+    altered_precedence = tmp_path / "altered-precedence.json"
+    altered_precedence.write_text(
+        json.dumps({**CONTRACT, "precedence": ["exact", "mount", "prefix"]}),
+        encoding="utf-8",
+    )
+    with pytest.raises(RouteClassError):
+        load_contract(altered_precedence)
+    altered_kinds = tmp_path / "altered-kinds.json"
+    altered_kinds.write_text(
+        json.dumps({**CONTRACT, "bootstrap_kinds": ["refresh", "exchange"]}),
+        encoding="utf-8",
+    )
+    with pytest.raises(RouteClassError):
+        load_contract(altered_kinds)
 
 
 NORMALIZATION_CASES = [
@@ -76,6 +106,8 @@ NORMALIZATION_CASES = [
     ("/api/v1//me", "reject"),
     ("/api/v1/me\x00x", "reject"),
     ("/api/v1/me\x1fx", "reject"),
+    ("/api/v1/blobs/a\\b", "reject"),
+    ("/api/v1/b\\admin", "reject"),
     ("/api/v1/me/", "/api/v1/me"),
     ("/", "/"),
     ("/api/v1/me", "/api/v1/me"),
@@ -343,6 +375,30 @@ def test_classification_cases(case: dict[str, Any]) -> None:
         assert result.get(key) == value, (key, result)
 
 
+def test_root_spa_mount_requires_catch_all_and_never_absorbs_api() -> None:
+    root_mount = {"match": "mount", "path": "/", "route_class": "public", "static": True}
+    with pytest.raises(RouteClassError) as info:
+        build_classifier([root_mount])
+    assert info.value.code == "invalid_root_mount"
+    with pytest.raises(RouteClassError):
+        build_classifier(
+            [
+                root_mount,
+                {"match": "prefix", "path": "/api/v1/me", "route_class": "session"},
+            ]
+        )
+    classifier = build_classifier(
+        [
+            root_mount,
+            {"match": "prefix", "path": "/api", "route_class": "session", "catch_all": True},
+        ]
+    )
+    assert classifier.classify("GET", "/").route_class == "public"
+    assert classifier.classify("GET", "/assets/app.js").route_class == "public"
+    assert classifier.classify("GET", "/api/v1/unlisted").route_class == "session"
+    assert classifier.classify("GET", "/api").route_class == "session"
+
+
 def test_root_spa_mount_does_not_swallow_api_catch_all() -> None:
     rules = [
         {"match": "mount", "path": "/", "route_class": "public", "static": True},
@@ -400,6 +456,79 @@ def test_catch_all_fails_closed_and_unclassified_raises() -> None:
     assert info.value.code == "unclassified"
 
 
+def test_rule_paths_must_be_normalized_catch_all_exact_shape_and_methods() -> None:
+    with pytest.raises(RouteClassError) as info:
+        build_classifier(
+            [{"match": "prefix", "path": "/api/v1/me/", "route_class": "session"}]
+        )
+    assert info.value.code == "normalization"
+    with pytest.raises(RouteClassError) as info:
+        build_classifier(
+            [{"match": "prefix", "path": "/api/v1//me", "route_class": "session"}]
+        )
+    assert info.value.code == "normalization"
+    with pytest.raises(RouteClassError) as info:
+        build_classifier(
+            [{"match": "prefix", "path": "/", "route_class": "session", "catch_all": True}]
+        )
+    assert info.value.code == "invalid_catch_all"
+    with pytest.raises(RouteClassError) as info:
+        build_classifier(
+            [
+                {
+                    "match": "prefix",
+                    "path": "/api/v1",
+                    "route_class": "session",
+                    "catch_all": True,
+                }
+            ]
+        )
+    assert info.value.code == "invalid_catch_all"
+    classifier = build_classifier(
+        [
+            {"match": "exact", "path": "/api/v1/me", "route_class": "session"},
+            {"match": "prefix", "path": "/api", "route_class": "session", "catch_all": True},
+        ]
+    )
+    # extraction wildcard method is accepted; CONNECT is not a known method
+    assert classifier.classify("*", "/api/v1/me").route_class == "session"
+    with pytest.raises(RouteClassError) as info:
+        classifier.classify("CONNECT", "/api/v1/me")
+    assert info.value.code == "unknown_method"
+    assert info.value.status == 405
+
+
+def test_import_fails_in_subprocess_when_vendored_contract_missing_or_malformed(
+    tmp_path: Path,
+) -> None:
+    import os
+    import shutil
+    import subprocess
+    import sys
+
+    src_pkg = Path(__file__).resolve().parents[1] / "src" / "nx_auth"
+    for idx, mode in enumerate(("missing", "malformed")):
+        root = tmp_path / f"import-failure-{idx}"
+        shutil.copytree(src_pkg, root / "nx_auth")
+        contract = root / "nx_auth" / "contracts" / "api-route-classes.json"
+        if mode == "missing":
+            contract.unlink()
+        else:
+            contract.write_text("{broken", encoding="utf-8")
+        env = os.environ.copy()
+        env["PYTHONPATH"] = str(root)
+        result = subprocess.run(
+            [sys.executable, "-c", "import nx_auth.route_classes"],
+            cwd=root,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode != 0, mode
+        assert "RouteClassError" in result.stderr or "invalid_contract" in result.stderr
+
+
 def test_refresh_only_legal_on_exact_auth_refresh() -> None:
     with pytest.raises(RouteClassError):
         build_classifier(
@@ -438,8 +567,9 @@ def test_built_wheel_contains_vendored_contract_json(tmp_path: Path) -> None:
         text=True,
         check=False,
     )
-    if result.returncode != 0:
-        pytest.skip(f"offline wheel build unavailable: {result.stderr.strip()}")
+    assert result.returncode == 0, (
+        f"uv build --wheel --offline failed ({result.returncode}): {result.stderr}"
+    )
     wheels = list(tmp_path.glob("*.whl"))
     assert len(wheels) == 1
     with zipfile.ZipFile(wheels[0]) as archive:

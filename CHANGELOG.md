@@ -67,6 +67,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   marker cookies are cleared on the next response and stale markers keep
   the strict web CSP.
 
+### Security follow-up (T2.1 review)
+
+- Root `/` SPA mount requires a `/api` session catch-all at boot and
+  never matches `/api/*` paths (unmatched API stays fail-closed 401).
+- Classifier aligned with the canonical dev gate: raw backslash rejected,
+  rule paths must be normalized, catch-all only `prefix /api session`,
+  extraction wildcard `*` accepted, `CONNECT` rejected (405).
+- Duplicate `Authorization`/`Cookie`/`Origin` headers rejected 400;
+  `/api/v1/me/mcp-clients/exchange` rejects session cookies 403;
+  shell/marker cookies allowed on verified machine routes; shell exchange
+  returns 404 in shell-less desktop mode.
+- Exchange error paths (scope/content-type/rate-limit/code) clear
+  stale/invalid auth cookies; valid+stale jars clear only stale names.
+- Desktop CSP marker rotates per session issuance/refresh/logout and
+  `AuthKit.desktop_csp_marker_valid` binds marker acceptance to the live
+  session so stale markers after logout/expiry yield strict web CSP.
+- Wheel-build failure now fails the test (skip only when `uv` absent);
+  added subprocess import-failure and live HTTP mixed→403 tests.
+
 ## [0.9.0] - 2026-12-14
 
 ### Added

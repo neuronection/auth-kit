@@ -54,6 +54,30 @@ def session_cookie_names(config: AuthConfig) -> tuple[str, ...]:
     )
 
 
+def auth_cookie_names(config: AuthConfig) -> tuple[str, ...]:
+    """Session/auth cookie names (configured + legacy ``nx_*`` variants).
+
+    Used by route-class credential checks (a machine route rejects these
+    but permits the boot-bound shell/marker cookies of a shell-attached
+    desktop client)."""
+    names = cookie_names(config)
+    prefix = config.cookie_prefix
+    return tuple(
+        dict.fromkeys(
+            (
+                names.access,
+                names.refresh,
+                names.csrf,
+                f"{prefix}access",
+                f"{prefix}refresh",
+                f"{prefix}csrf",
+                *LEGACY_COOKIE_NAMES,
+                LEGACY_HOST_PREFIXED_ACCESS,
+            )
+        )
+    )
+
+
 class LegacyCookieClearingMiddleware:
     """Expire pre-prefix `nx_*` cookies once, on sight (stale-jar retirement).
 
@@ -199,14 +223,36 @@ def clear_present_session_cookies(
     """Expire whichever auth-cookie names are present (stale/invalid jars)."""
     names = cookie_names(config)
     secure = config.cookie_secure
-    refresh_names = {names.refresh, f"{config.cookie_prefix}refresh"}
+    refresh_names = {
+        names.refresh,
+        f"{config.cookie_prefix}refresh",
+        "nx_refresh",
+    }
     for name in sorted(present_names):
-        if name in {names.access, f"{config.cookie_prefix}access", names.csrf}:
+        if name in {
+            names.access,
+            f"{config.cookie_prefix}access",
+            names.csrf,
+            "nx_access",
+            "__Host-nx_access",
+            "nx_csrf",
+        }:
             response.delete_cookie(name, path="/", secure=secure, samesite="lax")
         elif name in refresh_names:
             response.delete_cookie(
                 name, path=COOKIE_PATH_AUTH, secure=secure, samesite="lax"
             )
+
+
+def clear_present_session_cookie_headers(
+    config: AuthConfig, present_names: set[str]
+) -> list[tuple[bytes, bytes]]:
+    """Raw ``set-cookie`` expiry headers (for middleware JSON refusals)."""
+    from starlette.responses import Response
+
+    response = Response(status_code=204)
+    clear_present_session_cookies(response, config, present_names)
+    return list(response.raw_headers)
 
 
 def parse_cookies(header: str | None) -> dict[str, str]:
