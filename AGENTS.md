@@ -57,9 +57,10 @@ src/nx_auth/
 │                       limiter (Counter backends, frozen 5-bucket set,
 │                       RateLimitMiddleware + rate_limit dependency)
 ├── headers.py          SecurityHeadersMiddleware + HeaderPolicy
-│                       (web/desktop CSP split, ?shell= marker gating)
-├── cookies.py          cookie trio + double-submit CsrfMiddleware
-├── shell.py            per-boot shell secret + middleware (desktop)
+│                       (web/desktop CSP split, HttpOnly desktop_csp cookie marker)
+├── route_classes.py    vendored canonical route-class loader/normalizer/classifier
+├── cookies.py          cookie trio + shell/desktop_csp + double-submit CsrfMiddleware
+├── shell.py            ShellBootstrapStore + cookie shell gate + /shell/exchange
 ├── instance.py         instance modes, fail-closed read, transition guard rails
 ├── protocols.py        UserRecord/SessionRecord + store protocols
 ├── sqlalchemy_stores.py reference stores + users/auth_sessions/profiles/

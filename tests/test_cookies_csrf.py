@@ -107,6 +107,26 @@ def test_bearer_clients_skip_csrf_entirely() -> None:
         assert rotated.status_code == 200
 
 
+def test_refresh_exact_path_is_csrf_exempt_with_configured_origin() -> None:
+    with TestClient(
+        make_test_app(public_origin="http://testserver")
+    ) as client:
+        _register(client)
+        rotated = client.post(
+            "/api/v1/auth/refresh", headers={"Origin": "http://testserver"}
+        )
+        assert rotated.status_code == 200, rotated.text
+        # no broad refresh prefix exemption: a sibling path is not exempt
+        client.cookies.set("nx_refresh", "x")
+        assert (
+            client.post(
+                "/api/v1/auth/refresh/extra",
+                headers={"Origin": "http://testserver"},
+            ).status_code
+            != 200
+        )
+
+
 def test_get_requests_never_need_csrf() -> None:
     with TestClient(make_test_app()) as client:
         _register(client)

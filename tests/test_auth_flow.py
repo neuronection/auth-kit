@@ -13,11 +13,12 @@ from nx_auth.testing import csrf_headers, make_test_app
 
 EMAIL = "user@example.com"
 PASSWORD = "correct-horse-battery"
+ORIGIN = "http://testserver"
 
 
 @pytest.fixture
 def app() -> FastAPI:
-    return make_test_app()
+    return make_test_app(public_origin=ORIGIN)
 
 
 @pytest.fixture
@@ -117,7 +118,9 @@ def test_refresh_rotation_and_reuse_detection(app: FastAPI, client: TestClient) 
     old_refresh = client.cookies.get("nx_refresh")
     old_access = client.cookies.get("nx_access")
     assert old_refresh and old_access
-    rotated = client.post("/api/v1/auth/refresh", headers=csrf_headers(client))
+    rotated = client.post(
+        "/api/v1/auth/refresh", headers={"Origin": ORIGIN, **csrf_headers(client)}
+    )
     assert rotated.status_code == 200
     new_refresh = rotated.headers.get_list("set-cookie")
     assert not any(line.startswith(f"nx_refresh={old_refresh};") for line in new_refresh)
@@ -126,6 +129,7 @@ def test_refresh_rotation_and_reuse_detection(app: FastAPI, client: TestClient) 
     stale = replay.post(
         "/api/v1/auth/refresh",
         headers={
+            "Origin": ORIGIN,
             "Cookie": f"nx_refresh={old_refresh}; nx_csrf=proof",
             "X-CSRF-Token": "proof",
         },
@@ -152,7 +156,11 @@ def test_refresh_lost_rotation_race_revokes_family(
     monkeypatch.setattr(store, "rotate_if_current", lambda *args, **kwargs: False)
     raced = TestClient(app).post(
         "/api/v1/auth/refresh",
-        headers={"Cookie": f"nx_refresh={refresh_token}; nx_csrf=p", "X-CSRF-Token": "p"},
+        headers={
+            "Origin": ORIGIN,
+            "Cookie": f"nx_refresh={refresh_token}; nx_csrf=p",
+            "X-CSRF-Token": "p",
+        },
     )
     assert raced.status_code == 423
     assert raced.json()["detail"] == "Session revoked"
@@ -171,7 +179,11 @@ def test_logout_revokes_refresh_family(app: FastAPI, client: TestClient) -> None
     assert out.status_code == 200
     replay = TestClient(app).post(
         "/api/v1/auth/refresh",
-        headers={"Cookie": f"nx_refresh={refresh_token}; nx_csrf=p", "X-CSRF-Token": "p"},
+        headers={
+            "Origin": ORIGIN,
+            "Cookie": f"nx_refresh={refresh_token}; nx_csrf=p",
+            "X-CSRF-Token": "p",
+        },
     )
     assert replay.status_code == 401
     # Access survives logout (short-TTL by design); logout-all kills it.

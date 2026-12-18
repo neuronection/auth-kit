@@ -2,99 +2,154 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from fastapi import APIRouter, Header, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse
 
-from nx_auth.cookies import set_session_cookies
+from nx_auth.cookies import (
+    clear_present_session_cookies,
+    cookie_names,
+    parse_cookies,
+    set_session_cookies,
+    set_shell_cookies,
+)
+from nx_auth.deps import authenticate_session
 from nx_auth.instance import can_accept_local_boot
 from nx_auth.session_flow import issue_session
-from nx_auth.shell import shell_token_matches
-from nx_auth.tokens import AuthMode
+from nx_auth.shell import (
+    BootstrapError,
+    ShellBootstrapStore,
+    read_exchange_code,
+    validate_exchange_scope,
+)
+from nx_auth.tokens import (
+    AuthMode,
+    TokenError,
+    TokenKind,
+    family_id_of,
+    now_utc,
+    verify_token,
+)
 
 if TYPE_CHECKING:
     from nx_auth.install import AuthKit
 
 router = APIRouter(prefix="/api/v1/auth/desktop", tags=["auth"])
 
-_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
 
-
-def _caller_is_loopback(request: Request) -> bool:
-    """True when the TCP peer is loopback.
-
-    The disarmed-gate shape (shell-less desktop dev) may mint
-    the implicit owner to loopback callers ONLY — a network-reachable
-    server in this shape would hand owner sessions to any remote caller.
-    (Through an SSH port-forward the peer *is* loopback: that is the
-    supported remote-dev shape.)
-    """
-    client = request.client
-    return client is not None and client.host in _LOOPBACK_HOSTS
-
-
-def _host_is_loopback(request: Request) -> bool:
-    """True when the HTTP ``Host`` header names this loopback listener.
-
-    The peer check alone does not stop DNS rebinding: a public page
-    rebound to 127.0.0.1:<port> keeps a loopback *peer* while the browser
-    sends the attacker's domain in ``Host`` (and ``Origin``). Requiring
-    the Host to literally be a loopback name (with optional port) means
-    only pages served from this listener — the SPA itself — can name it.
-    """
-    host = (request.headers.get("host") or "").strip().lower()
-    if not host:
+def _valid_refresh_cookie(kit: AuthKit, token: str | None) -> bool:
+    if not token:
         return False
-    if host.startswith("["):  # [::1]:8000
-        hostname = host.split("]", 1)[0][1:]
-    elif host.count(":") == 1:  # 127.0.0.1:8000 / localhost:8000
-        hostname = host.rsplit(":", 1)[0]
-    else:  # bare IPv6 literal or plain name
-        hostname = host
-    return hostname in _LOOPBACK_HOSTS
+    try:
+        claims = verify_token(
+            kit.ring, kit.config, kind=TokenKind.REFRESH, token=token
+        )
+        family_id = family_id_of(claims)
+    except (TokenError, ValueError):
+        return False
+    user = kit.users.get(str(claims["sub"]))
+    if user is None or not user.is_active or user.token_version != int(claims["ver"]):
+        return False
+    family = kit.sessions.get(family_id)
+    if family is None or family.user_id != user.id or family.revoked_at is not None:
+        return False
+    now = now_utc()
+    return not (now >= family.absolute_expires_at or now >= family.expires_at)
 
 
 @router.post("/exchange")
-def desktop_exchange(
-    request: Request,
-    x_shell_token: str | None = Header(default=None, alias="X-Shell-Token"),
-) -> JSONResponse:
-    """Desktop Identity Mode boot exchange (contract §11).
+async def desktop_exchange(request: Request) -> JSONResponse:
+    """Desktop Identity Mode boot exchange (contract §11 / ADR-0088).
 
-    Mounted **only** when `identity_mode=desktop` (install-time decision
-    — the server entrypoint never routes it). Every call re-checks the
-    live instance state: once the instance is `authenticated`, this
-    endpoint answers 404 and `local-boot` tokens are rejected by the
-    dependency layer — a mode change can never leave a login-free hole.
+    Precedence: server/web or authenticated desktop answers **404 before any
+    cookie/credential/CSRF check**.  Open desktop with a currently valid
+    session/refresh cookie answers **403** (valid auth cookies untouched);
+    stale/invalid auth cookies are cleared/ignored.  The one-time code comes
+    from process memory and is accepted in the JSON body only.
     """
     kit: AuthKit = request.app.state.auth
     if kit.config.identity_mode != "desktop":
         raise HTTPException(status_code=404, detail="Not found")
-    # §11: the per-boot token is enforced only when a shell attached
-    # (secret configured — the middleware gate and this check share it).
-    # Shell-less desktop dev (gate disarmed — dev shape) configures no
-    # secret — then the exchange may mint the implicit owner to loopback
-    # callers ONLY: the dev server must never be network-reachable in
-    # this shape (that would hand owner sessions to any remote caller).
-    if kit.shell_secret is not None:
-        if not shell_token_matches(x_shell_token, kit.shell_secret):
-            raise HTTPException(status_code=403, detail="invalid shell token")
-    elif not (_caller_is_loopback(request) and _host_is_loopback(request)):
-        # Loopback peer AND loopback Host: the peer rule alone does not
-        # survive DNS rebinding (a rebound public page keeps a loopback
-        # peer while sending its own domain in Host/Origin); the Host
-        # rule closes that. Same 403 as a bad shell token — no signal
-        # about which layer refused.
-        raise HTTPException(status_code=403, detail="invalid shell token")
     if not can_accept_local_boot(kit.state):
         raise HTTPException(status_code=404, detail="Not found")
+    try:
+        validate_exchange_scope(request.scope)
+    except BootstrapError as error:
+        raise HTTPException(status_code=error.status, detail=error.detail) from error
+
+    names = cookie_names(kit.config)
+    cookies = parse_cookies(request.headers.get("cookie"))
+    access_cookie = cookies.get(names.access) or cookies.get(
+        f"{kit.config.cookie_prefix}access"
+    )
+    refresh_cookie = cookies.get(names.refresh)
+    access_valid = (
+        authenticate_session(kit, access_cookie) is not None
+        if access_cookie
+        else False
+    )
+    refresh_valid = _valid_refresh_cookie(kit, refresh_cookie)
+    if access_valid or refresh_valid:
+        raise HTTPException(status_code=403, detail="Already authenticated")
+
+    stale_names: set[str] = set()
+    for candidate in (
+        names.access,
+        f"{kit.config.cookie_prefix}access",
+        names.refresh,
+        names.csrf,
+    ):
+        if candidate in cookies:
+            stale_names.add(candidate)
+    if access_valid:
+        stale_names.discard(names.access)
+        stale_names.discard(f"{kit.config.cookie_prefix}access")
+    if refresh_valid:
+        stale_names.discard(names.refresh)
+
+    from nx_auth.deps import auth_rate_guard
+
+    auth_rate_guard(request, kit)
+    try:
+        code = await read_exchange_code(request)
+    except BootstrapError as error:
+        if stale_names:
+            response = JSONResponse(
+                status_code=error.status,
+                content={"detail": error.detail},
+                headers={"Cache-Control": "no-store"},
+            )
+            clear_present_session_cookies(response, kit.config, stale_names)
+            return response
+        raise HTTPException(status_code=error.status, detail=error.detail) from error
+    store: ShellBootstrapStore = kit.shell_bootstrap
+    if not store.consume_code(code):
+        response = JSONResponse(
+            status_code=401,
+            content={"detail": "invalid or expired exchange code"},
+            headers={"Cache-Control": "no-store"},
+        )
+        if stale_names:
+            clear_present_session_cookies(response, kit.config, stale_names)
+        return response
+
     owner = kit.provision_owner()
     kit.ensure_profile(owner.id)
     access, _refresh, csrf = issue_session(
         kit, owner, auth_mode=AuthMode.LOCAL_BOOT, label="desktop", with_refresh=False
     )
     kit.record(actor=owner.id, action="auth.desktop_exchange", resource=owner.id)
-    response = JSONResponse(status_code=200, content=owner.public)
+    response = JSONResponse(
+        status_code=200, content=owner.public, headers={"Cache-Control": "no-store"}
+    )
+    if stale_names:
+        clear_present_session_cookies(response, kit.config, stale_names)
     set_session_cookies(
         response, kit.config, access_token=access, refresh_token=None, csrf_token=csrf
+    )
+    set_shell_cookies(
+        response,
+        kit.config,
+        shell_token=store.shell_token_value,
+        marker_token=store.marker_token_value,
     )
     return response

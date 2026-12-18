@@ -78,11 +78,22 @@ CONTRACT_CASES: tuple[str, ...] = (
     "— carries nosniff, X-Frame-Options: DENY, frame-ancestors 'none', "
     "Referrer-Policy (nx_auth.headers policy object; per-product CSP choice)",
     "21 CSP split (H2): web responses serve script-src 'self'; 'unsafe-eval' "
-    "appears only for a document carrying the valid per-boot ?shell= marker; "
-    "a stale or absent marker keeps the strict web CSP",
+    "appears only for a response carrying the valid server-set HttpOnly "
+    "desktop_csp marker cookie bound to the live boot; a stale or absent "
+    "marker keeps the strict web CSP",
     "22 rate-limit knobs (D5): every <P>_RATELIMIT_* ceiling is reachable "
     "from both the .env file and the OS environment (OS env wins per key); "
     "ceilings resolve per request, never frozen at mount time",
+    "23 route classes (ADR-0088): closed session/machine/management/public/"
+    "bootstrap classifier loaded from the vendored canonical file; exact > "
+    "longest prefix > mount > catch-all; normalization 400; mixed 403; "
+    "unclassified fail-closed; machine/management mixed credential rules",
+    "24 shell bootstrap (ADR-0088): cookie-based shell gate with one-time "
+    "process-memory code (TTL/single-use/boot-bound), no ?shell=/X-Shell-Token; "
+    "exchange loopback/Host/JSON/Origin/cookie precedence matrix; refresh "
+    "configured-origin carve-out (no JSON body, access cookie ignored); "
+    "desktop exchange 404-before-cookie-check vs open-403; login/refresh arm "
+    "and logout clear",
 )
 
 #: Which kit test modules prove each `CONTRACT_CASES` row (§18). Kit-side
@@ -115,6 +126,15 @@ CONTRACT_CASE_TESTS: dict[str, tuple[str, ...]] = {
     "20": ("test_headers",),
     "21": ("test_headers",),
     "22": ("test_ratelimit_general", "test_knob_map"),
+    "23": ("test_route_classes", "test_enforcement"),
+    "24": (
+        "test_shell_bootstrap",
+        "test_shell_gate",
+        "test_headers",
+        "test_cookies_csrf",
+        "test_instance_modes",
+        "test_auth_flow",
+    ),
 }
 
 
@@ -265,6 +285,9 @@ def make_test_app(
     step_up_mode: StepUpMode | None = "delta",
     step_up: StepUpVerifier | None = None,
     step_up_store: StepUpProofStore | None = None,
+    public_origin: str | None = None,
+    route_rules: Sequence[Mapping[str, Any]] | None = None,
+    machine_verifier: Any = None,
 ) -> FastAPI:
     """Batteries-included app: in-memory SQLite, reference stores, audit
     sink, and `install()` applied. `auth_mode=None` simulates a fresh
@@ -290,18 +313,22 @@ def make_test_app(
     app = FastAPI()
     app.state.test_engine = engine
     app.state.test_factory = factory
+    rules = tuple(route_rules) if route_rules is not None else ()
+    config = AuthConfig(
+        iss="testkit",
+        identity_mode=identity_mode,  # type: ignore[arg-type]
+        registration_enabled=registration,
+        cookie_secure=cookie_secure,
+        require_shell_secret=require_shell_secret,
+        lockout_threshold=lockout_threshold,
+        auth_rate_per_minute=rate_per_minute,
+        auth_email_rate_per_minute=rate_per_minute,
+        public_origin=public_origin,
+        route_rules=rules,
+    )
     install(
         app,
-        config=AuthConfig(
-            iss="testkit",
-            identity_mode=identity_mode,  # type: ignore[arg-type]
-            registration_enabled=registration,
-            cookie_secure=cookie_secure,
-            require_shell_secret=require_shell_secret,
-            lockout_threshold=lockout_threshold,
-            auth_rate_per_minute=rate_per_minute,
-            auth_email_rate_per_minute=rate_per_minute,
-        ),
+        config=config,
         ring=make_test_keyring(),
         users=SqlUserStore(factory),
         sessions=SqlSessionStore(factory),
@@ -313,8 +340,14 @@ def make_test_app(
         step_up_store=step_up_store,
         shell_secret=shell_secret,
         shell_exempt_prefixes=shell_exempt_prefixes,
+        machine_verifier=machine_verifier,
     )
     return app
+
+
+def issue_shell_code(app: FastAPI) -> str:
+    """Mint a one-time shell bootstrap code for a test app (`js_api` shape)."""
+    return str(app.state.auth.shell_bootstrap.issue_code())
 
 
 __all__ = [
@@ -326,6 +359,7 @@ __all__ = [
     "assert_no_token_leak",
     "csrf_headers",
     "forge_token",
+    "issue_shell_code",
     "make_test_app",
     "make_test_keyring",
     "token_response",

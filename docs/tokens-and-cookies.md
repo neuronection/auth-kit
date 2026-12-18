@@ -105,9 +105,20 @@ shadowed for the refresh absolute TTL.
   mismatches with **403**.
 - The check is cookie-conditional: cookie-less Bearer clients (§9) are
   not subject to it — they hold no ambient credentials.
-- Bootstrap paths (`/api/v1/auth/login`, `/register`) are path-aware
-  CSRF-exempt so a stale foreign jar can be replaced without first
-  clearing it.
+- Bootstrap paths (`/api/v1/auth/login`, `/register`, `/demo`, `/mfa`,
+  `/setup`) are path-aware CSRF-exempt so a stale foreign jar can be
+  replaced without first clearing it. Exact `/api/v1/auth/refresh` is
+  CSRF-exempt (scoped refresh cookie path). Exact exchange routes
+  (`/api/v1/auth/desktop/exchange`, `/api/v1/shell/exchange`,
+  `/api/v1/me/mcp-clients/exchange`) are exempt only on their no-session
+  one-time-code proof branch; an authenticated shell re-arm requires the
+  session cookie + `X-CSRF-Token` echo. No prefix broadening.
+- Cookie-based shell bootstrap (ADR-0088): `<prefix>shell` and
+  `<prefix>desktop_csp` are HttpOnly, SameSite=Strict, Secure when
+  TLS/configured, path `/`, boot-bound and never persistent-unbound.
+  `desktop_csp` is the marker `SecurityHeadersMiddleware` reads via
+  `parse_cookies` for the desktop CSP; `?shell=` never marks CSP and a
+  stale/missing marker keeps the strict web CSP.
 
 ## Refresh rotation
 

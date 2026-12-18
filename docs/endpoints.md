@@ -10,13 +10,14 @@ everything else is enforced (see [enforcement.md](enforcement.md)).
 |---|---|---|
 | `POST /register` | — | create account (when `registration_enabled`), start a session family, set cookies. The first user created on an instance bootstraps admin (§12, applies when `is_admin` is left unspecified); the demo principal and explicit `is_admin=False` creations never do (§13). **404 on `open` instances** (§11.3 — personal devices have no self-signup; users come from the admin surface). 422 on password-policy violations. |
 | `POST /login` | — | verify password (dummy-hash compare on unknown users — no enumeration), enforce lockout (**423** when locked), rotate failure counters, issue session family + cookies. Generic `Invalid email or password` on failure. Mounted on `open` instances too: password holders created via the admin surface must authenticate for the open→authenticated transition (§4). |
-| `POST /refresh` | refresh cookie / body | rotation with reuse detection (see [tokens-and-cookies.md](tokens-and-cookies.md)); replay ⇒ family revoked + `ver` bump + **423**. |
-| `POST /logout` | session | revoke the current family, clear cookies. |
-| `POST /logout-all` | session | revoke every family for the user, bump `ver`, clear cookies. |
+| `POST /refresh` | refresh cookie / Bearer refresh token — exact `bootstrap_kind: refresh` | endpoint credential only; access/session cookie ignored as authority; any body ignored (empty/non-JSON accepted); a present `Origin` must match `AuthConfig.public_origin` in server/web (or the loopback listener in desktop/local or unconfigured loopback-only server); cross-origin/`null` ⇒ 403; not loopback/Host-bound in server/web; CSRF-exempt exact path; no-store; rotation with reuse detection (replay ⇒ family revoked + `ver` bump + **423**). |
+| `POST /logout` | session | revoke the current family, clear session + shell + marker cookies. |
+| `POST /logout-all` | session | revoke every family for the user, bump `ver`, clear all cookies. |
 | `GET /me` | session | the `PublicUser` shape (`id`, `email`, `full_name`, `is_admin`, `is_active`) — never hashes/counters. |
 | `POST /demo` | — | demo login — answers only on `demo_mode=true` instances (else 401/404), mints the fixed `demo_user_id` identity (never admin, even as user #1). |
 | `POST /step-up` | session + CSRF | password proof for a sensitive action: `{"action": <StepUpAction>, "password": "…"}`. `200 {"action", "expires_at"}` registers a family/action-bound proof for the configured TTL; wrong password **401** `{"code": "step_up_failed"}` (generic) + denied audit, no session family **403** `{"code": "step_up_unavailable"}`, unknown action **422**. Mounted only with the password step-up mechanism (404 otherwise). |
-| `POST /desktop/exchange` | shell token / loopback | Desktop Identity Mode only — see [desktop-mode.md](desktop-mode.md). 404 on server entrypoints. |
+| `POST /desktop/exchange` | bootstrap `exchange`: JSON `{code}` + loopback peer/Host + same-origin loopback `Origin` | Desktop Identity Mode only — see [desktop-mode.md](desktop-mode.md). Server/web or authenticated desktop ⇒ **404 before any cookie/credential check**; open desktop valid session/refresh cookie ⇒ **403** (valid cookies untouched; stale cleared/ignored); sets session + shell + marker, no-store. |
+| `POST /shell/exchange` | bootstrap `exchange`: JSON `{code}` + loopback peer/Host + same-origin `Origin`; session re-arm also needs valid session + `X-CSRF-Token` | arms/refreshes only shell + CSP marker, never mints/changes/clears a session; desktop only (404 server/web). |
 
 Register and login are rate-limited per IP and per email
 (`auth_rate_per_minute` / `auth_email_rate_per_minute`), and both are

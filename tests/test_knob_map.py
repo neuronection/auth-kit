@@ -220,3 +220,34 @@ def test_minimum_bounds_are_accepted() -> None:
     )
     assert config.lockout_minutes == 1
     assert config.password_min_length == 10
+
+
+def test_public_origin_is_normalized_and_fails_closed_when_malformed() -> None:
+    assert AuthConfig(iss="test", public_origin="https://example.com/").public_origin == (
+        "https://example.com"
+    )
+    assert (
+        AuthConfig(iss="test", public_origin="https://Example.COM:443").public_origin
+        == "https://example.com"
+    )
+    assert (
+        AuthConfig(iss="test", public_origin="http://example.com:80").public_origin
+        == "http://example.com"
+    )
+    assert (
+        AuthConfig(iss="test", public_origin="http://example.com:8090").public_origin
+        == "http://example.com:8090"
+    )
+    for bad in (
+        "not-a-url",
+        "ftp://example.com",
+        "https://example.com/path",
+        "https://example.com?x=1",
+        "https://user:pass@example.com",
+        "https://example.com, https://evil.example",
+        "https://example.com https://evil.example",
+    ):
+        with pytest.raises(ValueError):
+            AuthConfig(iss="test", public_origin=bad)
+    assert "public_origin" in NON_KNOB_FIELDS
+    assert "route_rules" in NON_KNOB_FIELDS

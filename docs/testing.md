@@ -6,9 +6,9 @@ product-level cases against their mounted kit.
 
 ## The contract cases
 
-`CONTRACT_CASES` is the family's 18-case security checklist (family
-guideline §18). Drift gates in every product CI re-run the applicable
-cases as `pytest -m contract`:
+`CONTRACT_CASES` is the family's 24-case security checklist (family
+guideline §18 + ADR-0088 route-class/shell rows). Drift gates in every
+product CI re-run the applicable cases as `pytest -m contract`:
 
 | # | Case |
 |---|---|
@@ -30,6 +30,12 @@ cases as `pytest -m contract`:
 | 16 | init (§4.4): `open` on a server entrypoint is never legal — seeded ⇒ `authenticated` with the loud warning; a stored `open` row is coerced to `authenticated` at boot with the same warning + an audit event; desktop keeps `open` |
 | 17 | init (§4): unknown `AUTH_MODE` env ⇒ seeded `authenticated` with a loud warning on both entrypoints |
 | 18 | init (§13): `demo_mode` written explicitly at init either way — never left unset |
+| 19 | rate limits R1–R8: buckets, independent windows, trusted proxy IP, degrade-open |
+| 20 | security headers baseline on every response incl. static mounts |
+| 21 | CSP split: web strict; `'unsafe-eval'` only with valid HttpOnly desktop_csp marker cookie (stale/missing keeps web; query never marks) |
+| 22 | rate-limit knobs reachable from `.env` and OS env; ceilings per-request |
+| 23 | route classes: vendored canonical loader/validation, normalization 400, precedence, mixed fail boot, unclassified fail-closed, machine/management mixed 403 |
+| 24 | shell bootstrap: cookie gate, one-time code TTL/single-use/boot-bound, exchange loopback/Host/JSON/Origin matrix, refresh configured-origin carve-out, desktop exchange 404/403 precedence, arm/clear |
 
 Cases 8 and the WS half of 5 are product-layer (profile binding, WS
 origin/ownership) — the kit proves the primitives; products prove their
@@ -56,7 +62,8 @@ from nx_auth.testing import (
 
 | Helper | Purpose |
 |---|---|
-| `make_test_app(auth_mode=…, identity_mode=…, demo=…, registration=…, cookie_secure=…, shell_secret=…, require_shell_secret=…, lockout_threshold=…, rate_per_minute=…, step_up_mode=…, step_up=…, step_up_store=…)` | batteries-included app: in-memory SQLite, reference stores, audit sink, `install()` applied. `auth_mode=None` simulates a fresh DB (fail-closed ⇒ authenticated) |
+| `make_test_app(auth_mode=…, identity_mode=…, demo=…, registration=…, cookie_secure=…, shell_secret=…, require_shell_secret=…, lockout_threshold=…, rate_per_minute=…, step_up_mode=…, step_up=…, step_up_store=…, public_origin=…, route_rules=…, machine_verifier=…)` | batteries-included app: in-memory SQLite, reference stores, audit sink, `install()` applied. `auth_mode=None` simulates a fresh DB (fail-closed ⇒ authenticated) |
+| `issue_shell_code(app)` | mint a one-time shell bootstrap code from the app's process-memory `ShellBootstrapStore` |
 | `make_test_keyring()` | deterministic ring for token tests |
 | `forge_token(key, claims, algorithm=…)` | mint malformed/foreign tokens for rejection tests (wrong key, wrong kind, stale `ver`, expired…) |
 | `assert_cookie_flags(lines, name, http_only=…, secure=…, path=…)` | exact cookie-flag assertions (case-insensitive `SameSite`) |
@@ -91,8 +98,9 @@ Guidelines for kit-adjacent tests:
   sessions should go through `issue_session` / the kit stores (or a
   shared fixture) — never hand-roll JWT claims.
 - **Both gate states for DIM** (see [desktop-mode.md](desktop-mode.md)):
-  shell-attached (token match/mismatch) and shell-less (loopback vs
-  non-loopback via `TestClient(app, client=(…))`).
+  shell-attached (boot-bound shell cookie, missing/stale → 403, one-time
+  code exchange) and shell-less (loopback vs non-loopback via
+  `TestClient(app, base_url=…, client=(…))`).
 - **Cookie flag assertions are case-insensitive** — Starlette
   serializes `SameSite=lax` lowercase.
 - **Anonymous behavior** needs an anonymous/raw client fixture; the
@@ -112,11 +120,12 @@ The suite covers the full checklist: token/cookie/CSRF mechanics
 (`test_tokens_and_keys`, `test_cookies_csrf`), flows and rotation
 (`test_auth_flow`, `test_session_store`), lockout and policy units
 (`test_units`), instance-mode no-bypass + DIM states and the §4 init
-rules (`test_instance_modes`), enforcement cookie/Bearer resolution
-(`test_enforcement`), the per-boot shell-secret gate (`test_shell_gate`),
-the §12 surface (`test_user_management`), production boot guards
-(`test_boot_guards`), the §16 knob map and knob-value bounds
-(`test_knob_map`), the S17 password-confirmation guard
+rules (`test_instance_modes`), enforcement cookie/Bearer resolution and
+route-class middleware (`test_enforcement`, `test_route_classes`), the
+cookie shell gate + bootstrap/refresh matrix (`test_shell_gate`,
+`test_shell_bootstrap`), the §12 surface (`test_user_management`),
+production boot guards (`test_boot_guards`), the §16 knob map and
+knob-value bounds (`test_knob_map`), the S17 password-confirmation guard
 (`test_password_confirmation_guard`), the at-rest cipher
 (`test_atrest`), and the checklist↔tests meta-gate
 (`test_contract_checklist`).

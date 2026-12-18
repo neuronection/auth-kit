@@ -5,9 +5,9 @@ response (`nosniff`, `X-Frame-Options: DENY`, `frame-ancestors 'none'`
 via the CSP body, `Referrer-Policy: strict-origin-when-cross-origin`);
 `HeaderPolicy` carries the product's CSP choice (career's template is
 the family default — web `script-src 'self'` vs desktop `'unsafe-eval'`
-served **only** to a document carrying the valid per-boot `?shell=`
-marker). Opt-in like the limiter: never wired into `install()`,
-products mount it explicitly with their policy object.
+served **only** when a server-set HttpOnly desktop CSP marker cookie is
+present and valid). Opt-in like the limiter: never wired into
+`install()`, products mount it explicitly with their policy object.
 
 HSTS stays at the nginx layer (ADR-0005) — except the
 behind-a-TLS-proxy emission health needs (`hsts_behind_proxy`), which
@@ -19,9 +19,10 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
-from urllib.parse import parse_qs
 
 from starlette.datastructures import MutableHeaders
+
+from nx_auth.cookies import parse_cookies
 
 #: The family CSP template (career's body, byte-for-byte). `script-src`
 #: is the only slot: web deployments keep `'self'`; the desktop shell
@@ -42,9 +43,9 @@ def web_csp() -> str:
 def desktop_csp() -> str:
     """Desktop shell CSP — adds `'unsafe-eval'` for the pywebview bridge.
 
-    Served only for the document whose `?shell=` query carries the valid
-    per-boot shell token (the `desktop_marker` predicate); browsers never
-    know the token, so web deployments keep the strict CSP.
+    Served only when the server-set HttpOnly desktop CSP marker cookie is
+    present and bound to the live shell/session/boot (the `desktop_marker`
+    predicate); browsers without the valid marker keep the strict CSP.
     """
     return CSP_TEMPLATE.format(script="'self' 'unsafe-eval'")
 
@@ -55,8 +56,8 @@ class HeaderPolicy:
 
     - `web_csp`/`desktop_csp`: the CSP pair; `web_csp=None` emits no CSP
       (health's API+separate-SPA-origin shape).
-    - `shell_param`: the query parameter carrying the per-boot desktop
-      marker (`shell` family-wide).
+    - `marker_cookie`: the server-set HttpOnly cookie carrying the
+      boot-bound desktop CSP marker (`<prefix>desktop_csp`).
     - `frame_overridable`: keep `X-Frame-Options` overridable per route
       (health's PDF-preview iframe relaxes to `SAMEORIGIN`).
     - `hsts_behind_proxy`: emit `Strict-Transport-Security` only when
@@ -67,7 +68,7 @@ class HeaderPolicy:
 
     web_csp: str | None = web_csp()
     desktop_csp: str | None = None
-    shell_param: str = "shell"
+    marker_cookie: str = "nx_desktop_csp"
     frame_options: str = "DENY"
     frame_overridable: bool = True
     hsts_behind_proxy: bool = False
@@ -117,8 +118,13 @@ class SecurityHeadersMiddleware:
             return
         marker: str | None = None
         if self.policy.desktop_csp is not None and self.desktop_marker is not None:
-            query = parse_qs(scope.get("query_string", b"").decode("latin-1"))
-            marker = query.get(self.policy.shell_param, [None])[0]
+            headers_map = {
+                key.decode("latin-1").lower(): value.decode("latin-1")
+                for key, value in scope.get("headers", [])
+            }
+            marker = parse_cookies(headers_map.get("cookie")).get(
+                self.policy.marker_cookie
+            )
         csp = self.policy.csp_for(
             desktop_document=bool(self.desktop_marker and self.desktop_marker(marker))
         )

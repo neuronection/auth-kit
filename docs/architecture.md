@@ -17,12 +17,14 @@ reference implementation).
 product app (FastAPI)
 │
 ├─ install(app, config, ring, users, sessions, profiles, instance, …)
-│    ├─ routers:  auth (/api/v1/auth/*) · me (/api/v1/me) · admin (/api/v1/admin)
+│    ├─ routers:  auth (/api/v1/auth/*) · shell (/api/v1/shell/exchange) ·
+│    │            me (/api/v1/me) · admin (/api/v1/admin)
 │    │            └─ desktop (/api/v1/auth/desktop/exchange) — desktop identity only
 │    ├─ middleware (outermost first):
-│    │    ShellSecretMiddleware   — §11 X-Shell-Token gate (shell-attached desktop)
-│    │    SessionAuthMiddleware   — session enforcement on /api/* (+ Bearer §9)
+│    │    RouteClassMiddleware    — normalize/classify, machine/management/bootstrap rules
+│    │    ShellGateMiddleware     — §11 boot-bound shell cookie gate (shell-attached desktop)
 │    │    CsrfMiddleware          — double-submit CSRF on non-safe methods
+│    │    SessionAuthMiddleware   — session enforcement on session/management (+ Bearer §9)
 │    └─ deps exposed on the kit: get_current_user · require_admin · get_optional_principal
 │
 └─ product routes read the verified Principal (scope state / Depends)
@@ -33,7 +35,7 @@ product app (FastAPI)
 
 | Module | Responsibility |
 |---|---|
-| `config.py` | `AuthConfig` — TTLs, lockout, password policy, rate limits, cookie mode, exempt prefixes, env loading (`from_env`) |
+| `config.py` | `AuthConfig` — TTLs, lockout, password policy, rate limits, cookie mode, exempt prefixes, route rules, configured `public_origin`, env loading (`from_env`) |
 | `keys.py` | `KeyRing` — per-kind HMAC keys (SESSION/REFRESH/DATA), `generate_key` |
 | `tokens.py` | `TokenKind` / `AuthMode`, `mint_token`, `verify_token`, `family_id_of`, `TokenError` |
 | `cookies.py` | Cookie names (`nx_*`, `__Host-nx_*`), set/clear/parse, `CsrfMiddleware` |
@@ -42,10 +44,11 @@ product app (FastAPI)
 | `lockout.py` | Failure counting, `is_locked`, 5×15-style thresholds |
 | `ratelimit.py` | Per-IP and per-email fixed windows, `client_ip` with trusted-proxy awareness |
 | `instance.py` | `InstanceMode`, `InstanceState`, `effective_auth_mode`, `request_transition` (admin-only mode changes) |
-| `dim.py` | Desktop Identity Mode exchange (§11) |
-| `shell.py` | Per-boot shell secret, `ShellSecretMiddleware`, `shell_token_matches` |
+| `route_classes.py` | Loads/validates vendored `contracts/api-route-classes.json`; normalization, precedence, classification seam |
+| `dim.py` | Desktop Identity Mode exchange (§11 / ADR-0088) |
+| `shell.py` | One-time `ShellBootstrapStore`, cookie shell gate, exact `/api/v1/shell/exchange`, bootstrap validation helpers |
 | `deps.py` | `authenticate_session` (the single verification path), request dependencies |
-| `enforcement.py` | `SessionAuthMiddleware` — cookie-or-Bearer enforcement with configured-name cookie resolution |
+| `enforcement.py` | `RouteClassMiddleware` + `SessionAuthMiddleware` |
 | `router.py` | `/api/v1/auth/*` flows (register, login, refresh, logout, me, demo) |
 | `user_admin.py` | `/api/v1/me` self-service + `/api/v1/admin` guard-railed management |
 | `principal.py` | `Principal` — the verified caller; the only identity endpoints should trust |

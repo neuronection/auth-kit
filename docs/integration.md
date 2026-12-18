@@ -26,7 +26,6 @@ from pathlib import Path
 
 from fastapi import FastAPI
 from nx_auth import AuthConfig, KeyRing, install
-from nx_auth.shell import generate_shell_secret
 from nx_auth.sqlalchemy_stores import (
     SqlInstanceStore,
     SqlProfileStore,
@@ -44,12 +43,17 @@ factory = sessionmaker(engine)
 app = FastAPI()
 kit = install(
     app,
-    config=AuthConfig(iss="study", identity_mode="server"),
+    config=AuthConfig(
+        iss="study",
+        identity_mode="server",
+        public_origin="https://study.example.com",  # resolved product base URL
+    ),
     ring=KeyRing.load_or_generate(Path("secret.key"), "SA"),
     users=SqlUserStore(factory),
     sessions=SqlSessionStore(factory),
     profiles=SqlProfileStore(factory),
     instance=SqlInstanceStore(factory),
+    step_up_mode="delta",
     shell_secret=None,             # desktop entrypoints only (see desktop-mode.md)
 )
 ```
@@ -61,25 +65,35 @@ kit = install(
 | `kit.config` | the effective `AuthConfig` |
 | `kit.ring` | the `KeyRing` |
 | `kit.state` | live `InstanceState` (auth_mode / demo_mode) |
-| `kit.shell_secret` | the per-boot secret or `None` (gate disarmed) |
+| `kit.shell_secret` | server-side per-boot helper secret or `None` (gate disarmed) |
+| `kit.shell_bootstrap` | `ShellBootstrapStore` (one-time codes + boot-bound cookie values) |
+| `kit.issue_shell_code()` | mint a one-time code for `js_api` (never URL/storage/log) |
 | `kit.record(actor, action, resource, …)` | write an audit event through the configured `AuditSink` |
 | `kit.ensure_profile(user_id)` | auto-provision the Default profile (§6) |
 | `kit.provision_owner()` | create/return the implicit desktop owner (DIM) |
 
-What gets mounted (in order): the `auth`, `me`, and `admin` routers (plus
-the desktop router when `identity_mode="desktop"`), `CsrfMiddleware`,
-`SessionAuthMiddleware`, and — only when a `shell_secret` is provided —
-`ShellSecretMiddleware`. Endpoint dependencies are available as
+What gets mounted (in order): the `auth`, `shell`, `me`, and `admin`
+routers (plus the desktop router when `identity_mode="desktop"`), then
+middleware outermost → innermost: `RouteClassMiddleware`,
+`ShellGateMiddleware`, `CsrfMiddleware`, `SessionAuthMiddleware`.
+Endpoint dependencies are available as
 `nx_auth.deps.get_current_user`, `require_admin`,
 `get_optional_principal`.
 
+Products declare `AuthConfig.route_rules` (or `install(route_rules=…)`)
+against the vendored canonical route-class contract; when omitted,
+auth-kit uses a backward-compatible default rule set built from
+`auth_exempt_prefixes` plus the kit's own bootstrap routes and a
+fail-closed `/api` catch-all. `machine_verifier` is the product seam for
+verifying scoped machine credentials on `machine` routes.
+
 `shell_exempt_prefixes` (install-time, default empty) lists
 navigation-served content routes (PDF iframes, `<img>` subresources)
-that skip the shell token because browsers cannot set custom headers on
-navigations . Contract rule for every exempt route:
-safe-method GET, session-authenticated, owner-scoped with 404 for
-foreign ids. Session minting and state-changing routes are never
-exempt. See [desktop-mode.md](desktop-mode.md).
+that skip the shell cookie gate because browsers cannot carry it on
+navigations. Contract rule for every exempt route: safe-method GET,
+session-authenticated, owner-scoped with 404 for foreign ids. Session
+minting and state-changing routes are never exempt. See
+[desktop-mode.md](desktop-mode.md).
 
 ## `AuthConfig` reference
 
@@ -96,12 +110,14 @@ exempt. See [desktop-mode.md](desktop-mode.md).
 | `registration_enabled` | `True` | closed ⇒ `POST /register` refuses (invite/first-admin flows own account creation) |
 | `cookie_secure` | `False` | `True` ⇒ `__Host-` cookie names + `Secure` flags (TLS deployments) |
 | `trusted_proxy_count` | `0` | how many X-Forwarded-For hops to trust for client IP (rate limits / audit) |
-| `require_shell_secret` | `False` | desktop: gate `/api/*` behind `X-Shell-Token` (§11) |
+| `require_shell_secret` | `False` | desktop: require the boot-bound shell cookie on `session`/`management` routes (§11) |
+| `route_rules` | `()` | product-declared closed route-class rules (not env-routed) |
+| `public_origin` | `None` | configured public base URL (`scheme://host[:port]`, default ports canonicalized, never `Host`; not env-routed) used for refresh `Origin` equality |
 | `demo_user_id` | `"00000000-…d0e0"` | fixed UUID of the demo identity (§13) |
 
 | `auth_rate_per_minute` | `10` | per-IP rate limit on auth flows |
 | `auth_email_rate_per_minute` | `30` | per-account (email) bucket |
-| `auth_exempt_prefixes` | `("/api/v1/auth/", "/api/v1/health", "/api/docs", "/api/v1/shell/rendered")` | prefixes `SessionAuthMiddleware` leaves open |
+| `auth_exempt_prefixes` | `("/api/v1/auth/", "/api/v1/health", "/api/docs", "/api/v1/shell/rendered")` | legacy default rule-set inputs; explicit `route_rules` supersede |
 | `extra` | `{}` | free-form config bag for product extensions |
 
 Derived: `access_ttl_seconds`, `refresh_ttl_seconds`,
@@ -242,7 +258,7 @@ changes so far (see `CHANGELOG.md` for the full log):
 | Bearer session tokens on enforced routes | cookie-less §9 clients now work on enforced `/api/*`; if a product wants to keep them out, restrict at its own layer |
 | 72-byte bcrypt cap → 422 | password forms should surface the policy error; legacy >72-byte passwords hash-truncated before (bcrypt semantics) — users may need to re-set |
 | CAS refresh rotation | concurrent refresh no longer double-rotates; client code that raced two refreshes now sees one 423 on the loser — acceptable, retry through login |
-| DIM loopback rule | shell-less dev exchange 403s non-loopback callers — remote-dev over tunnels is fine (loopback peer), routable binds are not |
+| Declared route classes / shell bootstrap | products adopt `route_rules`, `public_origin`, cookie shell bootstrap; `?shell=`/`X-Shell-Token` are removed |
 | Deactivated users ⇒ 401 everywhere | `is_active=False` now kills live sessions on next request, not just login |
 
 Upgrading checklist for a product: bump the dependency → run the

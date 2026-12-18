@@ -17,7 +17,8 @@ from nx_auth.instance import InstanceState, read_state
 from nx_auth.keys import KeyRing
 from nx_auth.protocols import EmailAlreadyExists, ProfileStore, UserRecord
 from nx_auth.ratelimit import RateLimiter
-from nx_auth.shell import ShellSecretMiddleware
+from nx_auth.route_classes import RouteClassifier, build_classifier
+from nx_auth.shell import ShellBootstrapStore, ShellGateMiddleware
 
 if TYPE_CHECKING:
     from nx_auth.protocols import InstanceStore, SessionStore, UserStore
@@ -48,6 +49,21 @@ class AuthKit:
     #: `PasswordStepUpVerifier` is configured; products' SQL stores implement
     #: `StepUpProofStore`.
     step_up_store: StepUpProofStore | None = None
+    #: Process-memory one-time shell codes + boot-bound cookie values.
+    shell_bootstrap: ShellBootstrapStore = field(default_factory=ShellBootstrapStore)
+    #: Product-provided seam verifying scoped machine credentials on
+    #: `machine` routes (`verifier(scope, token)` or `verifier(token)`).
+    machine_verifier: Any = None
+
+    @property
+    def shell_attached(self) -> bool:
+        return self.config.identity_mode == "desktop" and (
+            self.config.require_shell_secret or self.shell_secret is not None
+        )
+
+    def issue_shell_code(self) -> str:
+        """Mint a one-time shell bootstrap code for `js_api`."""
+        return self.shell_bootstrap.issue_code()
 
     @property
     def state(self) -> InstanceState:
@@ -100,6 +116,8 @@ def install(
     shell_secret: str | None = None,
     shell_exempt_prefixes: tuple[str, ...] = (),
     owner_email: str = "owner@local",
+    route_rules: tuple[Any, ...] | None = None,
+    machine_verifier: Any = None,
 ) -> AuthKit:
     """Wire the family auth surface onto a FastAPI app.
 
@@ -109,11 +127,16 @@ def install(
     - mounts `/api/v1/me/*` (account self-service) and
       `/api/v1/admin/*` (user management, instance mode) at their exact
       §12 paths — both require a session;
-    - adds the double-submit CSRF middleware (cookies);
-    - adds the shell-secret middleware when `require_shell_secret`;
-      `shell_exempt_prefixes` lists navigation-served content routes
-      (PDF iframes, `<img>`) that skip the shell token but must stay
-      session-authenticated and owner-scoped.
+    - adds the route-class middleware (normalize/classify, machine/
+      management/bootstrap rules; declared via `route_rules` or
+      `AuthConfig.route_rules`, with a backward-compatible default set);
+    - adds the cookie shell gate when desktop shell-attached
+      (`require_shell_secret` or `shell_secret`); `shell_exempt_prefixes`
+      lists navigation-served content routes (PDF iframes, `<img>`) that
+      skip the shell cookie but must stay session-authenticated and
+      owner-scoped;
+    - registers middleware outermost → innermost: RouteClass →
+      ShellGate → CSRF → SessionAuth.
 
     `step_up_mode` is mandatory: `"mechanism"` requires a
     `StepUpVerifier` and enforces it on the sensitive admin routes;
@@ -171,7 +194,15 @@ def install(
 
     from nx_auth.dim import router as desktop_router
     from nx_auth.router import router as auth_router
+    from nx_auth.shell import router as shell_router
     from nx_auth.user_admin import admin_router, me_router
+
+    effective_rules = (
+        route_rules
+        if route_rules is not None
+        else (config.route_rules or _default_route_rules(config))
+    )
+    classifier: RouteClassifier = build_classifier(effective_rules)
 
     kit = AuthKit(
         config=config,
@@ -188,9 +219,13 @@ def install(
         step_up=step_up,
         step_up_mode=step_up_mode,
         step_up_store=step_up_store,
+        shell_bootstrap=ShellBootstrapStore(secret=shell_secret),
+        machine_verifier=machine_verifier,
     )
     app.state.auth = kit
+    app.state.route_classifier = classifier
     app.include_router(auth_router)
+    app.include_router(shell_router)
     if step_up_store is not None:
         # Mounted only with the password mechanism configured: an install
         # without it keeps answering 404 on the path.
@@ -199,6 +234,16 @@ def install(
     app.include_router(admin_router)
     if config.identity_mode == "desktop":
         app.include_router(desktop_router)
+
+    # Runtime order (outermost → innermost):
+    # product RequestId → RouteClass → ShellGate → CSRF → SessionAuth →
+    # product profile binding → router.  Starlette adds middleware at the
+    # front, so register innermost first.
+    from nx_auth.enforcement import RouteClassMiddleware, SessionAuthMiddleware
+
+    app.add_middleware(
+        SessionAuthMiddleware, kit=kit, exempt_prefixes=config.auth_exempt_prefixes
+    )
     app.add_middleware(
         CsrfMiddleware,
         cookie_name=cookie_names(config).csrf,
@@ -211,23 +256,82 @@ def install(
         from nx_auth.cookies import LegacyCookieClearingMiddleware
 
         app.add_middleware(LegacyCookieClearingMiddleware)
-    from nx_auth.enforcement import SessionAuthMiddleware
-
     app.add_middleware(
-        SessionAuthMiddleware, kit=kit, exempt_prefixes=config.auth_exempt_prefixes
+        ShellGateMiddleware, kit=kit, exempt_prefixes=shell_exempt_prefixes
     )
-    if config.require_shell_secret:
-        if not shell_secret:
-            raise ValueError(
-                "require_shell_secret=True needs a per-boot secret "
-                "(nx_auth.shell.generate_shell_secret())"
-            )
-        app.add_middleware(
-            ShellSecretMiddleware,
-            secret=shell_secret,
-            exempt_prefixes=shell_exempt_prefixes,
-        )
+    app.add_middleware(RouteClassMiddleware, kit=kit, classifier=classifier)
     return kit
+
+
+def _default_route_rules(config: AuthConfig) -> list[dict[str, Any]]:
+    """Backward-compatible rule set for products that have not declared
+    their own route-class rules yet: the historical exempt prefixes plus
+    the kit's own exact bootstrap/refresh routes and the fail-closed
+    `/api` session catch-all."""
+    rules: list[dict[str, Any]] = []
+    for prefix in config.auth_exempt_prefixes:
+        rules.append({"match": "prefix", "path": prefix, "route_class": "public"})
+    rules.extend(
+        [
+            {
+                "match": "exact",
+                "path": "/api/v1/auth/me",
+                "route_class": "session",
+            },
+            {
+                "match": "exact",
+                "path": "/api/v1/auth/logout",
+                "route_class": "session",
+            },
+            {
+                "match": "exact",
+                "path": "/api/v1/auth/logout-all",
+                "route_class": "session",
+            },
+            {
+                "match": "prefix",
+                "path": "/api/v1/auth/step-up",
+                "route_class": "session",
+            },
+            {
+                "match": "exact",
+                "path": "/api/v1/auth/desktop/exchange",
+                "route_class": "bootstrap",
+                "bootstrap_kind": "exchange",
+            },
+            {
+                "match": "exact",
+                "path": "/api/v1/shell/exchange",
+                "route_class": "bootstrap",
+                "bootstrap_kind": "exchange",
+            },
+            {
+                "match": "exact",
+                "path": "/api/v1/me/mcp-clients/exchange",
+                "route_class": "bootstrap",
+                "bootstrap_kind": "exchange",
+            },
+            {
+                "match": "exact",
+                "path": "/api/v1/auth/refresh",
+                "route_class": "bootstrap",
+                "bootstrap_kind": "refresh",
+            },
+            {
+                "match": "mount",
+                "path": "/",
+                "route_class": "public",
+                "static": True,
+            },
+            {
+                "match": "prefix",
+                "path": "/api",
+                "route_class": "session",
+                "catch_all": True,
+            },
+        ]
+    )
+    return rules
 
 
 def audit_rows(engine: Any) -> list[dict[str, Any]]:
