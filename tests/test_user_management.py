@@ -31,7 +31,7 @@ from nx_auth.sqlalchemy_stores import (
     SqlSessionStore,
     SqlUserStore,
 )
-from nx_auth.testing import csrf_headers, make_test_app
+from nx_auth.testing import csrf_headers, issue_shell_code, make_test_app
 
 EMAIL = "admin@example.com"
 PLAIN_EMAIL = "plain@example.com"
@@ -39,13 +39,15 @@ SECOND_ADMIN_EMAIL = "second-admin@example.com"
 DELEGATE_EMAIL = "delegate@example.com"
 PASSWORD = "correct-horse-battery"
 NEW_PASSWORD = "another-strong-pass"
+ORIGIN = "http://testserver"
+LOOPBACK = "http://127.0.0.1:8090"
 ADMIN_KEYS = {"id", "email", "full_name", "is_admin", "is_active", "created_at", "activity_count"}
 PUBLIC_KEYS = {"id", "email", "full_name", "is_admin", "is_active"}
 
 
 @pytest.fixture
 def app() -> FastAPI:
-    return make_test_app()
+    return make_test_app(public_origin=ORIGIN)
 
 
 @pytest.fixture
@@ -74,7 +76,11 @@ def access_probe(app: FastAPI, token: str) -> Any:
 def refresh_probe(app: FastAPI, token: str) -> Any:
     return TestClient(app).post(
         "/api/v1/auth/refresh",
-        headers={"Cookie": f"nx_refresh={token}; nx_csrf=p", "X-CSRF-Token": "p"},
+        headers={
+            "Origin": ORIGIN,
+            "Cookie": f"nx_refresh={token}; nx_csrf=p",
+            "X-CSRF-Token": "p",
+        },
     )
 
 
@@ -853,10 +859,11 @@ def test_instance_authenticated_to_open_revokes_every_session() -> None:
 
 
 def test_instance_open_to_authenticated_sets_owner_credentials() -> None:
-    app = make_test_app(auth_mode="open", identity_mode="desktop", shell_secret="boot-secret")
-    with TestClient(app) as client:
+    app = make_test_app(auth_mode="open", identity_mode="desktop")
+    with TestClient(app, base_url=LOOPBACK, client=("127.0.0.1", 50000)) as client:
         exchanged = client.post(
-            "/api/v1/auth/desktop/exchange", headers={"X-Shell-Token": "boot-secret"}
+            "/api/v1/auth/desktop/exchange",
+            json={"code": issue_shell_code(app)},
         )
         assert exchanged.status_code == 200
         owner_id = exchanged.json()["id"]
@@ -887,10 +894,11 @@ def test_instance_open_to_authenticated_sets_owner_credentials() -> None:
 
 
 def test_instance_open_to_authenticated_needs_owner_credentials() -> None:
-    app = make_test_app(auth_mode="open", identity_mode="desktop", shell_secret="boot-secret")
-    with TestClient(app) as client:
+    app = make_test_app(auth_mode="open", identity_mode="desktop")
+    with TestClient(app, base_url=LOOPBACK, client=("127.0.0.1", 50000)) as client:
         exchanged = client.post(
-            "/api/v1/auth/desktop/exchange", headers={"X-Shell-Token": "boot-secret"}
+            "/api/v1/auth/desktop/exchange",
+            json={"code": issue_shell_code(app)},
         )
         assert exchanged.status_code == 200
         # §11.3: an `open` instance mounts no self-registration — a

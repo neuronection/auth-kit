@@ -57,9 +57,10 @@ src/nx_auth/
 │                       limiter (Counter backends, frozen 5-bucket set,
 │                       RateLimitMiddleware + rate_limit dependency)
 ├── headers.py          SecurityHeadersMiddleware + HeaderPolicy
-│                       (web/desktop CSP split, ?shell= marker gating)
-├── cookies.py          cookie trio + double-submit CsrfMiddleware
-├── shell.py            per-boot shell secret + middleware (desktop)
+│                       (web/desktop CSP split, HttpOnly desktop_csp cookie marker)
+├── route_classes.py    vendored canonical route-class loader/normalizer/classifier
+├── cookies.py          cookie trio + shell/desktop_csp + double-submit CsrfMiddleware
+├── shell.py            ShellBootstrapStore + cookie shell gate + /shell/exchange
 ├── instance.py         instance modes, fail-closed read, transition guard rails
 ├── protocols.py        UserRecord/SessionRecord + store protocols
 ├── sqlalchemy_stores.py reference stores + users/auth_sessions/profiles/
@@ -96,8 +97,9 @@ tests/                  the contract test suite (contract §18 subset)
 ## Build & test
 
 ```bash
-uv venv .venv && uv pip install -e ".[dev]"   # bootstrap once
-./scripts/verify.sh                            # ruff + mypy strict + pytest
+uv venv .venv && uv pip install -e ".[dev,native-oauth]"   # bootstrap once
+./scripts/verify.sh                            # ruff + mypy strict + pytest (checks native-oauth extra)
+./scripts/preflight-native-oauth.sh            # optional: lock/offline install + extra-aware pip-audit
 ```
 
 ## Conventions
@@ -110,4 +112,5 @@ uv venv .venv && uv pip install -e ".[dev]"   # bootstrap once
   columns, never rename/retype/drop.
 - Semver via `scripts/version_manager.py`; `CHANGELOG.md` follows Keep
   a Changelog (both under `## [Unreleased]`).
-- License: Apache-2.0.
+- License: Apache-2.0; optional `native-oauth` extra pins Authlib
+  1.9.5 and joserfc 1.8.0 (both BSD-3-Clause).

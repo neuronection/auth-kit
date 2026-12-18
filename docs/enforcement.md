@@ -18,17 +18,51 @@ the one place identity is resolved. It verifies:
 trust it (or the request dependencies built on it) and never raw
 headers/cookies.
 
+## Middleware order and `RouteClassMiddleware`
+
+`install()` registers (outermost → innermost):
+`RequestIdMiddleware` (product) → `RouteClassMiddleware` →
+`ShellGateMiddleware` → `CsrfMiddleware` → `SessionAuthMiddleware` →
+product profile binding → router.
+
+`nx_auth.route_classes` loads/validates the vendored canonical
+`contracts/api-route-classes.json` (closed classes, precedence,
+normalization flags, bootstrap kinds). `RouteClassMiddleware`:
+
+1. rejects paths with encoded separators, raw/encoded backslashes, dot
+   segments, duplicate slashes, control characters or NUL with **400**
+   before any match (duplicate `Authorization`/`Cookie`/`Origin` headers
+   are also 400), requires rule paths already normalized, and normalizes
+   one trailing slash on non-root paths;
+2. classifies exact > longest segment prefix > non-root mount >
+   fail-closed `/api` catch-all; mixed/conflicting declarations fail
+   boot; unclassified live routes fail closed; a root `/` SPA mount
+   requires a `/api` session catch-all at boot and never matches
+   `/api/*`;
+3. stashes the class in scope state; `public`/`machine`/`bootstrap` skip
+   session auth, only `session`/`management` require a session;
+4. verifies machine credentials (`machine_verifier` seam) and rejects
+   session/auth cookies/session JWTs on `machine` (401 when
+   missing/invalid + `WWW-Authenticate`, 403 for session/auth cookies or
+   mixed; boot shell/marker cookies are allowed), rejects device/machine
+   Bearer and mixed credentials on `management` (403), and rejects
+   device tokens on `session` (403);
+5. enforces the `bootstrap` `exchange` loopback peer+Host, JSON body,
+   same-origin loopback `Origin`/`Sec-Fetch-Site` rules and the
+   `refresh` configured-public-origin carve-out, with `Cache-Control:
+   no-store`.
+
 ## `SessionAuthMiddleware`
 
 Mounted by `install()` for every request. For HTTP it:
 
-1. skips `auth_exempt_prefixes` (auth flows, health probe, docs, render
-   beacon by default — extend via `AuthConfig`);
+1. enforces only `session`/`management` classes (legacy fallback:
+   skips `auth_exempt_prefixes` when no class state is present);
 2. reads the access cookie **by its configured name**
    (`cookie_names(config).access`) — a cookie under the other TLS
    mode's name is inert and never shadows the live session;
 3. falls back to `Authorization: Bearer <session token>` for cookie-less
-   clients (§9 "User client" class: CLI / MCP / scripts);
+   clients (§9 "User client" class: CLI / scripts);
 4. verifies through `authenticate_session` and stashes the
    `Principal` in scope state as `nx_principal` for endpoint
    dependencies;
@@ -58,28 +92,30 @@ Both read the scope-stashed principal when the middleware ran; they
 fall back to their own resolution otherwise (e.g. in tests mounting the
 router standalone).
 
-## Shell-token gate (§11)
+## Cookie shell gate (§11)
 
-With `require_shell_secret=True` **and** a configured `shell_secret`,
-`ShellSecretMiddleware` demands `X-Shell-Token: <per-boot secret>` on
-`/api/*` (the browser SPA receives it as `?shell=` from the desktop
-shell). Two request classes cannot carry the header and are exempt:
-`/ws` (browsers cannot set WS handshake headers — the session cookie
-carries identity there instead) and product-listed
-`shell_exempt_prefixes` (navigation-served content — PDF iframes,
-`<img>`). The exempt-route contract: safe-method GET,
-session-authenticated, owner-scoped with 404 for foreign ids — the
-exemption skips the token, never the session check. See
+In desktop shell-attached mode (`require_shell_secret=True` or a
+configured `shell_secret`), `ShellGateMiddleware` requires the
+boot-bound HttpOnly SameSite=Strict `<prefix>shell` cookie on
+`session`/`management` routes; `public`/`bootstrap` routes skip and a
+`machine` route bypasses only after its credential was verified.
+Product-listed `shell_exempt_prefixes` (navigation-served content — PDF
+iframes, `<img>`) skip the shell cookie only, never the session check.
+The retired `?shell=` query and `X-Shell-Token` header are gone. See
 [desktop-mode.md](desktop-mode.md).
 
 ## CSRF interplay
 
 `CsrfMiddleware` gates non-safe cookie-authenticated requests with the
-double-submit token. It deliberately does **not** apply to cookie-less
-Bearer clients — they hold no ambient credential, so there is nothing
-for CSRF to protect. The two middleware are complementary: CSRF guards
-*ambient* credentials (browsers), the session check guards *all*
-requests.
+double-submit token on `session`/`management` routes. It deliberately
+does **not** apply to cookie-less Bearer clients — they hold no ambient
+credential, so there is nothing for CSRF to protect. The exact bootstrap
+carve-outs are `POST /api/v1/auth/refresh` (always) and the exchange
+routes only on their no-session one-time-code proof branch; an
+authenticated session-cookie shell re-arm still requires the echo. Public
+and machine routes skip CSRF. The middlewares are complementary: CSRF
+guards *ambient* credentials (browsers), the session check guards *all*
+session/management requests.
 
 ## Product-layer scoping (what the kit does NOT do)
 

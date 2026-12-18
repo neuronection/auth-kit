@@ -7,7 +7,12 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
-from nx_auth.cookies import clear_session_cookies, cookie_names, new_csrf_token, set_session_cookies
+from nx_auth.cookies import (
+    clear_all_cookies,
+    cookie_names,
+    new_csrf_token,
+    set_session_cookies,
+)
 from nx_auth.deps import auth_rate_guard, client_ip_from_request, get_current_user
 from nx_auth.instance import can_accept_demo, can_accept_registration
 from nx_auth.lockout import LockoutState, is_locked, register_failure
@@ -20,6 +25,13 @@ from nx_auth.passwords import (
 from nx_auth.principal import Principal
 from nx_auth.protocols import AtomicRotateStore, EmailAlreadyExists, UserRecord
 from nx_auth.session_flow import device_hint, issue_session
+from nx_auth.shell import (
+    BootstrapError,
+    arm_shell_response,
+    validate_loopback_origin,
+    validate_refresh_origin,
+    validate_shell_arming_origin,
+)
 from nx_auth.tokens import (
     AuthMode,
     TokenError,
@@ -67,6 +79,7 @@ def _limit(request: Request, kit: AuthKit, *, with_email: str | None = None) -> 
 def _respond(
     kit: AuthKit,
     user: UserRecord,
+    request: Request,
     *,
     status_code: int,
     tokens: tuple[str, str | None, str],
@@ -76,6 +89,7 @@ def _respond(
     set_session_cookies(
         response, kit.config, access_token=access, refresh_token=refresh, csrf_token=csrf
     )
+    arm_shell_response(request, response, kit, session_token=access)
     return response
 
 
@@ -88,6 +102,7 @@ def register(body: RegisterIn, request: Request) -> JSONResponse:
     # users on personal devices come from the admin surface (§12).
     if not can_accept_registration(kit.state):
         raise HTTPException(status_code=404, detail="Not found")
+    validate_shell_arming_origin(request, kit)
     email = body.email.lower().strip()
     _limit(request, kit, with_email=email)
     if not kit.config.registration_enabled:
@@ -109,6 +124,7 @@ def register(body: RegisterIn, request: Request) -> JSONResponse:
     return _respond(
         kit,
         user,
+        request,
         status_code=201,
         tokens=issue_session(
             kit,
@@ -129,6 +145,7 @@ def login(body: LoginIn, request: Request) -> JSONResponse:
     # holders created via the admin surface must authenticate for the
     # open→authenticated transition (§4); unknown creds get the generic
     # 401 either way.
+    validate_shell_arming_origin(request, kit)
     email = body.email.lower().strip()
     _limit(request, kit, with_email=email)
     user = kit.users.get_by_email(email)
@@ -167,6 +184,7 @@ def login(body: LoginIn, request: Request) -> JSONResponse:
     return _respond(
         kit,
         user,
+        request,
         status_code=200,
         tokens=issue_session(
             kit,
@@ -192,6 +210,12 @@ def _deny_refresh_reuse(kit: AuthKit, user: UserRecord, family_id: str) -> None:
 @router.post("/refresh")
 def refresh(request: Request) -> JSONResponse:
     kit = _kit(request)
+    try:
+        validate_refresh_origin(request.scope, kit.config)
+        if getattr(kit, "shell_attached", False):
+            validate_loopback_origin(request.scope)
+    except BootstrapError as error:
+        raise HTTPException(status_code=error.status, detail=error.detail) from error
     _limit(request, kit)
     names = cookie_names(kit.config)
     token = request.cookies.get(names.refresh)
@@ -260,7 +284,9 @@ def refresh(request: Request) -> JSONResponse:
         auth_mode=auth_mode,
         family_id=family_id,
     )
-    response = JSONResponse(status_code=200, content=user.public)
+    response = JSONResponse(
+        status_code=200, content=user.public, headers={"Cache-Control": "no-store"}
+    )
     set_session_cookies(
         response,
         kit.config,
@@ -268,6 +294,7 @@ def refresh(request: Request) -> JSONResponse:
         refresh_token=refresh_token,
         csrf_token=new_csrf_token(),
     )
+    arm_shell_response(request, response, kit, session_token=access_token)
     kit.record(actor=user.id, action="auth.refresh", resource=family_id)
     return response
 
@@ -279,7 +306,8 @@ def logout(request: Request, principal: Principal = Depends(get_current_user)) -
         kit.sessions.revoke(principal.family_id)
     kit.record(actor=principal.user_id, action="auth.logout", resource=principal.user_id)
     response = JSONResponse(status_code=200, content={"detail": "Signed out"})
-    clear_session_cookies(response, kit.config)
+    clear_all_cookies(response, kit.config)
+    kit.shell_bootstrap.rotate_session_marker()
     return response
 
 
@@ -292,7 +320,8 @@ def logout_all(request: Request, principal: Principal = Depends(get_current_user
     response = JSONResponse(
         status_code=200, content={"detail": "Signed out everywhere", "revoked": revoked}
     )
-    clear_session_cookies(response, kit.config)
+    clear_all_cookies(response, kit.config)
+    kit.shell_bootstrap.rotate_session_marker()
     return response
 
 
@@ -312,6 +341,7 @@ def demo_login(request: Request) -> JSONResponse:
     kit = _kit(request)
     if not can_accept_demo(kit.state):
         raise HTTPException(status_code=404, detail="Not found")
+    validate_shell_arming_origin(request, kit)
     user = kit.users.get(kit.config.demo_user_id)
     if user is None:
         try:
@@ -341,6 +371,7 @@ def demo_login(request: Request) -> JSONResponse:
     return _respond(
         kit,
         user,
+        request,
         status_code=200,
         tokens=issue_session(
             kit,

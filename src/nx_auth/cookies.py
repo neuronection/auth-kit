@@ -13,6 +13,8 @@ class CookieNames:
     access: str
     refresh: str
     csrf: str
+    shell: str
+    desktop_csp: str
 
 
 #: The unprefixed family names (pre-0.7.0). After a product adopts a
@@ -33,7 +35,13 @@ def cookie_names(config: AuthConfig) -> CookieNames:
     """
     prefix = config.cookie_prefix
     access = f"__Host-{prefix}access" if config.cookie_secure else f"{prefix}access"
-    return CookieNames(access=access, refresh=f"{prefix}refresh", csrf=f"{prefix}csrf")
+    return CookieNames(
+        access=access,
+        refresh=f"{prefix}refresh",
+        csrf=f"{prefix}csrf",
+        shell=f"{prefix}shell",
+        desktop_csp=f"{prefix}desktop_csp",
+    )
 
 
 def session_cookie_names(config: AuthConfig) -> tuple[str, ...]:
@@ -43,6 +51,30 @@ def session_cookie_names(config: AuthConfig) -> tuple[str, ...]:
         names.access,
         f"{config.cookie_prefix}access",
         names.refresh,
+    )
+
+
+def auth_cookie_names(config: AuthConfig) -> tuple[str, ...]:
+    """Session/auth cookie names (configured + legacy ``nx_*`` variants).
+
+    Used by route-class credential checks (a machine route rejects these
+    but permits the boot-bound shell/marker cookies of a shell-attached
+    desktop client)."""
+    names = cookie_names(config)
+    prefix = config.cookie_prefix
+    return tuple(
+        dict.fromkeys(
+            (
+                names.access,
+                names.refresh,
+                names.csrf,
+                f"{prefix}access",
+                f"{prefix}refresh",
+                f"{prefix}csrf",
+                *LEGACY_COOKIE_NAMES,
+                LEGACY_HOST_PREFIXED_ACCESS,
+            )
+        )
     )
 
 
@@ -148,6 +180,81 @@ def clear_session_cookies(response: Any, config: AuthConfig) -> None:
     response.delete_cookie(names.csrf, path="/", secure=secure, samesite="lax")
 
 
+def set_shell_cookies(
+    response: Any, config: AuthConfig, *, shell_token: str, marker_token: str
+) -> None:
+    """Arm the boot-bound shell cookie and desktop CSP marker (HttpOnly,
+    SameSite=Strict, Secure when TLS/configured; never session authority)."""
+    names = cookie_names(config)
+    secure = config.cookie_secure
+    response.set_cookie(
+        names.shell,
+        shell_token,
+        httponly=True,
+        secure=secure,
+        samesite="strict",
+        path="/",
+    )
+    response.set_cookie(
+        names.desktop_csp,
+        marker_token,
+        httponly=True,
+        secure=secure,
+        samesite="strict",
+        path="/",
+    )
+
+
+def clear_shell_cookies(response: Any, config: AuthConfig) -> None:
+    names = cookie_names(config)
+    secure = config.cookie_secure
+    response.delete_cookie(names.shell, path="/", secure=secure, samesite="strict")
+    response.delete_cookie(names.desktop_csp, path="/", secure=secure, samesite="strict")
+
+
+def clear_all_cookies(response: Any, config: AuthConfig) -> None:
+    clear_session_cookies(response, config)
+    clear_shell_cookies(response, config)
+
+
+def clear_present_session_cookies(
+    response: Any, config: AuthConfig, present_names: set[str]
+) -> None:
+    """Expire whichever auth-cookie names are present (stale/invalid jars)."""
+    names = cookie_names(config)
+    secure = config.cookie_secure
+    refresh_names = {
+        names.refresh,
+        f"{config.cookie_prefix}refresh",
+        "nx_refresh",
+    }
+    for name in sorted(present_names):
+        if name in {
+            names.access,
+            f"{config.cookie_prefix}access",
+            names.csrf,
+            "nx_access",
+            "__Host-nx_access",
+            "nx_csrf",
+        }:
+            response.delete_cookie(name, path="/", secure=secure, samesite="lax")
+        elif name in refresh_names:
+            response.delete_cookie(
+                name, path=COOKIE_PATH_AUTH, secure=secure, samesite="lax"
+            )
+
+
+def clear_present_session_cookie_headers(
+    config: AuthConfig, present_names: set[str]
+) -> list[tuple[bytes, bytes]]:
+    """Raw ``set-cookie`` expiry headers (for middleware JSON refusals)."""
+    from starlette.responses import Response
+
+    response = Response(status_code=204)
+    clear_present_session_cookies(response, config, present_names)
+    return list(response.raw_headers)
+
+
 def parse_cookies(header: str | None) -> dict[str, str]:
     cookies: dict[str, str] = {}
     if not header:
@@ -162,15 +269,26 @@ def parse_cookies(header: str | None) -> dict[str, str]:
 #: Bootstrap paths that mint or exchange pre-session credentials. CSRF does
 #: not apply to them (contract §10/§12): the browser may arrive with a
 #: stale cookie jar from a previous session, and login must not 403 on it —
-#: the session the bootstrap establishes is the CSRF boundary.
+#: the session the bootstrap establishes is the CSRF boundary.  Refresh and
+#: the exchange routes are handled by exact-path rules below (no prefix
+#: broadening; exchange routes are exempt only on their no-session
+#: one-time-code proof branch).
 DEFAULT_CSRF_EXEMPT_PREFIXES = (
     "/api/v1/auth/login",
-    "/api/v1/auth/refresh",
     "/api/v1/auth/register",
     "/api/v1/auth/demo",
     "/api/v1/auth/mfa",
-    "/api/v1/auth/desktop/exchange",
     "/api/v1/auth/setup",
+)
+
+#: Exact CSRF-exempt bootstrap paths (§10/ADR-0088).
+CSRF_EXEMPT_EXACT_PATHS = frozenset({"/api/v1/auth/refresh"})
+CSRF_EXEMPT_EXCHANGE_PATHS = frozenset(
+    {
+        "/api/v1/auth/desktop/exchange",
+        "/api/v1/shell/exchange",
+        "/api/v1/me/mcp-clients/exchange",
+    }
 )
 
 
@@ -207,8 +325,11 @@ class CsrfMiddleware:
             await self.app(scope, receive, send)
             return
         path = scope.get("path", "")
+        if path in CSRF_EXEMPT_EXACT_PATHS:
+            await self.app(scope, receive, send)
+            return
         if any(path.startswith(prefix) for prefix in self.exempt_prefixes):
-            # Bootstrap paths (login/refresh/register/...) mint or exchange
+            # Bootstrap paths (login/register/...) mint or exchange
             # pre-session credentials: a stale cookie jar from a previous
             # session must not 403 the bootstrap (contract §10/§12).
             await self.app(scope, receive, send)
@@ -218,6 +339,20 @@ class CsrfMiddleware:
             for key, value in scope.get("headers", [])
         }
         cookies = parse_cookies(headers.get("cookie"))
+        state = scope.get("state") or {}
+        if path in CSRF_EXEMPT_EXCHANGE_PATHS:
+            session_present = any(name in cookies for name in self.session_cookie_names)
+            if state.get("nx_bootstrap_cookie_ignored"):
+                session_present = False
+            if not session_present:
+                await self.app(scope, receive, send)
+                return
+        route_class = state.get("nx_route_class")
+        if route_class in ("public", "machine") or (
+            route_class == "bootstrap" and path not in CSRF_EXEMPT_EXCHANGE_PATHS
+        ):
+            await self.app(scope, receive, send)
+            return
         csrf_cookie = cookies.get(self.cookie_name, "")
         session_present = any(name in cookies for name in self.session_cookie_names)
         if not csrf_cookie and not session_present:

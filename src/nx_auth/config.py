@@ -3,9 +3,10 @@ from __future__ import annotations
 import logging
 import os
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import Any, Literal
+from urllib.parse import urlsplit
 
 from nx_auth.instance import IdentityMode, parse_identity_mode
 
@@ -71,6 +72,57 @@ def _parse_identity(raw: object) -> str | None:
 _COOKIE_PREFIX_RE = re.compile(r"^[a-z][a-z0-9]*_$")
 
 
+def normalize_origin(raw: str, *, allow_root_path: bool = False) -> str:
+    """Canonicalize an origin/public-base URL to ``scheme://host[:port]``.
+
+    Rejects multi-value input, credentials, query/fragment, non-root paths
+    (unless ``allow_root_path`` for a configured public base URL) and any
+    scheme other than http/https. Default ports are dropped so
+    ``https://example.com:443/`` and ``https://example.com`` compare equal.
+    """
+    if not isinstance(raw, str):
+        raise ValueError("origin must be a string")
+    text = raw.strip()
+    if not text or any(character in text for character in (",", " ", "\t", "\r", "\n")):
+        raise ValueError(f"malformed or multi-value origin {raw!r}")
+    parts = urlsplit(text)
+    if parts.scheme.lower() not in ("http", "https"):
+        raise ValueError(f"origin scheme must be http or https (got {raw!r})")
+    if parts.username is not None or parts.password is not None:
+        raise ValueError(f"origin must not carry credentials ({raw!r})")
+    if parts.query or parts.fragment or "?" in text or "#" in text:
+        raise ValueError(f"origin must not carry query/fragment ({raw!r})")
+    if parts.path not in ("", "/") or (parts.path == "/" and not allow_root_path):
+        raise ValueError(f"origin must not carry a path ({raw!r})")
+    try:
+        hostname = parts.hostname
+        port = parts.port
+    except ValueError as error:
+        raise ValueError(f"malformed origin {raw!r}") from error
+    if not hostname:
+        raise ValueError(f"origin missing host ({raw!r})")
+    host = hostname.lower()
+    if ":" in host:
+        host = f"[{host}]"
+    scheme = parts.scheme.lower()
+    default_port = 443 if scheme == "https" else 80
+    if port is not None and port <= 0:
+        raise ValueError(f"invalid origin port ({raw!r})")
+    hostport = host if port is None or port == default_port else f"{host}:{port}"
+    return f"{scheme}://{hostport}"
+
+
+def normalize_public_origin(raw: object) -> str | None:
+    """Validate/normalize ``AuthConfig.public_origin`` (None = unconfigured)."""
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise ValueError("public_origin must be a string or None")
+    if raw.strip() == "":
+        return None
+    return normalize_origin(raw, allow_root_path=True)
+
+
 # §16 knob map (ADR-0028 §3): every env-tunable of `AuthConfig` with its
 # canonical `<PREFIX>_<SUFFIX>` env name and parser. `from_env` and
 # `knob_overrides` both read through this table, so the OS-environment
@@ -107,6 +159,15 @@ NON_KNOB_FIELDS: dict[str, str] = {
     "demo_user_id": "contract-fixed UUID (§13) — the demo principal id is not operator-tunable",
     "cookie_prefix": "code constant — the per-app prefix (co-location cookie isolation); never env",
     "auth_exempt_prefixes": "structural route list, set in code per product (not a tunable)",
+    "route_rules": (
+        "structural route-class declarations set in code per product against "
+        "the closed vocabulary (not a tunable)"
+    ),
+    "public_origin": (
+        "not read from auth-kit env — passed explicitly by the product from its "
+        "resolved public base URL (never from Host); normalized to "
+        "scheme://host[:port]"
+    ),
     "extra": "structural escape hatch for product-specific keys, not a knob",
 }
 
@@ -181,6 +242,8 @@ class AuthConfig:
         "/api/docs",
         "/api/v1/shell/rendered",
     )
+    route_rules: tuple[Mapping[str, Any], ...] = ()
+    public_origin: str | None = None
     extra: dict[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -191,8 +254,15 @@ class AuthConfig:
         object.__setattr__(
             self, "identity_mode", parse_identity_mode(self.identity_mode).value
         )
+        object.__setattr__(self, "public_origin", normalize_public_origin(self.public_origin))
         if not self.iss:
             raise ValueError("iss (product slug) is required")
+        rules = tuple(self.route_rules or ())
+        if rules:
+            from nx_auth.route_classes import build_classifier
+
+            build_classifier(rules)
+        object.__setattr__(self, "route_rules", rules)
         # Cookie prefix (co-location isolation): per-app names (`ha_access`, `sa_csrf`,
         # …) so same-hostname co-location cannot shadow cookies (cookies
         # are scoped by hostname — ports are ignored). Lowercase letter

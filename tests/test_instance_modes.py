@@ -17,12 +17,13 @@ from nx_auth.instance import (
     request_transition,
 )
 from nx_auth.sqlalchemy_stores import SqlInstanceStore, SqlProfileStore, SqlUserStore
-from nx_auth.testing import make_test_app, make_test_keyring
+from nx_auth.testing import issue_shell_code, make_test_app, make_test_keyring
 from nx_auth.tokens import AuthMode, TokenKind, mint_token
 
 pytestmark = pytest.mark.contract  # identity-auth §18 contract cases
 
 CONFIG = AuthConfig(iss="testkit")
+LOOPBACK = "http://127.0.0.1:8090"
 
 
 def _local_boot_token() -> str:
@@ -56,18 +57,28 @@ def test_local_boot_rejected_on_server_identity_even_when_open() -> None:
         assert me.status_code == 401
 
 
-def test_exchange_requires_matching_shell_secret() -> None:
-    app = make_test_app(auth_mode="open", identity_mode="desktop", shell_secret="boot-secret")
-    with TestClient(app) as client:
-        assert client.post("/api/v1/auth/desktop/exchange").status_code == 403
-        wrong = client.post(
-            "/api/v1/auth/desktop/exchange", headers={"X-Shell-Token": "nope"}
+def test_exchange_requires_one_time_code() -> None:
+    app = make_test_app(
+        auth_mode="open",
+        identity_mode="desktop",
+        shell_secret="boot-secret",
+        require_shell_secret=True,
+    )
+    with TestClient(app, base_url=LOOPBACK, client=("127.0.0.1", 50000)) as client:
+        assert (
+            client.post(
+                "/api/v1/auth/desktop/exchange",
+                json={"code": "wrong"},
+                headers={"Origin": LOOPBACK},
+            ).status_code
+            == 401
         )
-        assert wrong.status_code == 403
         right = client.post(
-            "/api/v1/auth/desktop/exchange", headers={"X-Shell-Token": "boot-secret"}
+            "/api/v1/auth/desktop/exchange",
+            json={"code": issue_shell_code(app)},
+            headers={"Origin": LOOPBACK},
         )
-        assert right.status_code == 200
+        assert right.status_code == 200, right.text
         body = right.json()
         assert body["is_admin"] is True
         # Owner got the auto Default profile.
@@ -82,12 +93,14 @@ def test_exchange_requires_matching_shell_secret() -> None:
         instance = SqlInstanceStore(factory)
         instance.set("auth_mode", "authenticated")
         assert client.get("/api/v1/auth/me").status_code == 401
-        # A fresh boot attempt (no cookies ⇒ no CSRF short-circuit) sees
-        # the endpoint as absent.
+        # A fresh boot attempt sees the endpoint as absent (404 before any
+        # cookie/credential check).
         client.cookies.clear()
         assert (
             client.post(
-                "/api/v1/auth/desktop/exchange", headers={"X-Shell-Token": "boot-secret"}
+                "/api/v1/auth/desktop/exchange",
+                json={"code": issue_shell_code(app)},
+                headers={"Origin": LOOPBACK},
             ).status_code
             == 404
         )
@@ -99,11 +112,15 @@ def test_exchange_without_shell_secret_is_dev_open() -> None:
     callers of the dev server — browser dev needs no accounts. The Host
     header must name the loopback listener (the SPA's own origin)."""
     app = make_test_app(auth_mode="open", identity_mode="desktop")
-    with TestClient(app, client=("127.0.0.1", 50000)) as client:
+    with TestClient(
+        app, base_url="http://127.0.0.1:8100", client=("127.0.0.1", 50000)
+    ) as client:
         response = client.post(
-            "/api/v1/auth/desktop/exchange", headers={"Host": "127.0.0.1:8100"}
+            "/api/v1/auth/desktop/exchange",
+            json={"code": issue_shell_code(app)},
+            headers={"Host": "127.0.0.1:8100"},
         )
-        assert response.status_code == 200
+        assert response.status_code == 200, response.text
         assert response.json()["is_admin"] is True
         assert client.get("/api/v1/auth/me").status_code == 200
 
@@ -115,7 +132,9 @@ def test_exchange_without_shell_secret_rejects_non_loopback_callers() -> None:
     app = make_test_app(auth_mode="open", identity_mode="desktop")
     with TestClient(app, client=("203.0.113.9", 50000)) as client:
         response = client.post(
-            "/api/v1/auth/desktop/exchange", headers={"Host": "127.0.0.1:8100"}
+            "/api/v1/auth/desktop/exchange",
+            json={"code": issue_shell_code(app)},
+            headers={"Host": "127.0.0.1:8100"},
         )
         assert response.status_code == 403
         assert client.get("/api/v1/auth/me").status_code == 401
@@ -125,22 +144,29 @@ def test_exchange_without_shell_secret_rejects_dns_rebinding() -> None:
     """DNS-rebinding defense: a public page rebound to 127.0.0.1 keeps a
     loopback TCP peer but sends the attacker's domain in Host/Origin.
     The loopback-peer rule alone would mint the attacker an owner
-    session; the Host rule refuses it (same 403 as a bad shell token —
-    no signal about which layer refused)."""
+    session; the Host rule refuses it."""
     app = make_test_app(auth_mode="open", identity_mode="desktop")
     with TestClient(app, client=("127.0.0.1", 50000)) as client:
         for host in ("evil.example", "evil.example:8100", "rebind.attacker.test"):
-            response = client.post("/api/v1/auth/desktop/exchange", headers={"Host": host})
+            response = client.post(
+                "/api/v1/auth/desktop/exchange",
+                json={"code": issue_shell_code(app)},
+                headers={"Host": host},
+            )
             assert response.status_code == 403, host
         assert client.get("/api/v1/auth/me").status_code == 401
 
 
 def test_exchange_without_shell_secret_accepts_loopback_host_variants() -> None:
     app = make_test_app(auth_mode="open", identity_mode="desktop")
-    with TestClient(app, client=("127.0.0.1", 50000)) as client:
-        for host in ("localhost:8100", "127.0.0.1", "[::1]:8100", "::1"):
-            response = client.post("/api/v1/auth/desktop/exchange", headers={"Host": host})
-            assert response.status_code == 200, host
+    for host in ("localhost:8100", "127.0.0.1", "[::1]:8100", "::1"):
+        with TestClient(app, client=("127.0.0.1", 50000)) as client:
+            response = client.post(
+                "/api/v1/auth/desktop/exchange",
+                json={"code": issue_shell_code(app)},
+                headers={"Host": host},
+            )
+            assert response.status_code == 200, (host, response.text)
 
 
 def test_open_instance_mounts_no_self_registration() -> None:

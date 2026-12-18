@@ -7,6 +7,85 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Closed API route classes (ADR-0088 / plan 258 T2.1).**
+  `nx_auth.route_classes` loads and validates the vendored canonical
+  `contracts/api-route-classes.json` (classes `session | machine |
+  management | public | bootstrap`, `bootstrap_kind: exchange | refresh`,
+  precedence exact > longest prefix > non-root mount > fail-closed
+  `/api` catch-all, path normalization flags; no Python duplicates) and
+  exports the classifier/contract seam for products and extractors.
+  Missing/malformed contracts fail import/boot. Paths with encoded
+  separators, dot segments, duplicate slashes, control characters or NUL
+  answer **400** before any class match. `RouteClassMiddleware` rejects
+  mixed credentials (cookies/session JWTs on machine, device tokens on
+  management/session) with 403, verifies machine credentials through the
+  product `machine_verifier` seam (401 + `WWW-Authenticate` otherwise),
+  and enforces the bootstrap exchange/refresh rules. Runtime order:
+  RequestId → RouteClass → ShellGate → CSRF → SessionAuth.
+- **`AuthConfig.route_rules` and configured `public_origin`** (both
+  `NON_KNOB_FIELDS`): products pass their resolved public base URL;
+  normalized to `scheme://host[:port]` with default-port canonicalization;
+  malformed/multi-value fails boot; never read from env or `Host`.
+  Products without rules keep a backward-compatible default rule set.
+- **Cookie-based shell bootstrap and CSP marker.** `ShellBootstrapStore`
+  holds process-memory one-time high-entropy codes (~30 s TTL, single-use,
+  boot-bound) and boot-bound cookie values; `<prefix>shell` and
+  `<prefix>desktop_csp` are HttpOnly SameSite=Strict Secure-when-TLS,
+  never persistent-unbound. `POST /api/v1/shell/exchange` arms only
+  shell+marker (no session mint); login/register/demo/refresh arm in
+  desktop shell-attached loopback same-origin mode; logout/logout-all
+  clear all. `SecurityHeadersMiddleware` reads the desktop CSP marker
+  cookie via `parse_cookies`; `?shell=` and the legacy shell header are
+  retired. `generate_shell_secret` remains a server-side helper only.
+- **Desktop exchange precedence** (`dim.py`): server/web or authenticated
+  desktop answers **404 before any cookie/credential/CSRF check**; open
+  desktop with a valid session/refresh cookie answers **403** (valid
+  cookies untouched; stale/invalid auth cookies cleared/ignored);
+  wrong/expired/replayed code 401; success sets session + shell + marker
+  atomically, no-store.
+- **Refresh carve-out**: exact `POST /api/v1/auth/refresh` is
+  `bootstrap_kind: refresh`; refresh cookie/Bearer only (access/session
+  cookie never authority), body ignored (empty/non-JSON accepted),
+  `Origin` must match configured `public_origin` in server/web (or the
+  loopback listener in desktop/local / unconfigured loopback server);
+  cross-origin/`null` 403; CSRF-exempt exact path only; no-store; reuse
+  revokes the family. New contract rows 23/24; tests
+  `test_route_classes.py`, `test_shell_bootstrap.py` and updated
+  `test_headers.py`, `test_shell_gate.py`, `test_cookies_csrf.py`,
+  `test_enforcement.py`, `test_instance_modes.py`, `test_auth_flow.py`,
+  `test_knob_map.py`.
+
+### Changed
+
+- `HeaderPolicy.shell_param` is removed; use `marker_cookie` (default
+  `nx_desktop_csp`) with `SecurityHeadersMiddleware`'s `desktop_marker`
+  predicate. The csrf exemption list now uses exact refresh/exchange
+  paths with exchange exempt only on the no-session code-proof branch.
+- Cookie-based shell gate replaces `ShellSecretMiddleware`; stale shell/
+  marker cookies are cleared on the next response and stale markers keep
+  the strict web CSP.
+
+### Security follow-up (T2.1 review)
+
+- Root `/` SPA mount requires a `/api` session catch-all at boot and
+  never matches `/api/*` paths (unmatched API stays fail-closed 401).
+- Classifier aligned with the canonical dev gate: raw backslash rejected,
+  rule paths must be normalized, catch-all only `prefix /api session`,
+  extraction wildcard `*` accepted, `CONNECT` rejected (405).
+- Duplicate `Authorization`/`Cookie`/`Origin` headers rejected 400;
+  `/api/v1/me/mcp-clients/exchange` rejects session cookies 403;
+  shell/marker cookies allowed on verified machine routes; shell exchange
+  returns 404 in shell-less desktop mode.
+- Exchange error paths (scope/content-type/rate-limit/code) clear
+  stale/invalid auth cookies; valid+stale jars clear only stale names.
+- Desktop CSP marker rotates per session issuance/refresh/logout and
+  `AuthKit.desktop_csp_marker_valid` binds marker acceptance to the live
+  session so stale markers after logout/expiry yield strict web CSP.
+- Wheel-build failure now fails the test (skip only when `uv` absent);
+  added subprocess import-failure and live HTTP mixed→403 tests.
+
 ## [0.9.0] - 2026-12-14
 
 ### Added

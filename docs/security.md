@@ -80,7 +80,7 @@ Contract cases 19 + 22 in `testing.CONTRACT_CASES` pin this surface;
 
 `nx_auth.headers.SecurityHeadersMiddleware` + `HeaderPolicy` — one
 middleware, per-product policy (`HeaderPolicy(web_csp=…,
-desktop_csp=…, shell_param="shell", frame_overridable=True,
+desktop_csp=…, marker_cookie="nx_desktop_csp", frame_overridable=True,
 hsts_behind_proxy=False, extra=…)`):
 
 - family baseline on every response: `nosniff`,
@@ -92,10 +92,12 @@ hsts_behind_proxy=False, extra=…)`):
 - CSP comes from the family template (`web_csp()` / `desktop_csp()`,
   career's body): web deployments serve `script-src 'self'`; the
   **desktop variant** (adds `'unsafe-eval'` for the pywebview bridge)
-  is served only to a document whose `?shell=` query carries the valid
-  per-boot token (the `desktop_marker` predicate) — browsers never know
-  the token. `web_csp=None` emits no CSP (health's
-  API+separate-SPA-origin shape);
+  is served only when the server-set HttpOnly `desktop_csp` marker cookie
+  is present and valid for the live shell/session/boot (the
+  `desktop_marker` predicate; `HeaderPolicy.marker_cookie`, default
+  `nx_desktop_csp`). Query parameters (`?shell=`) never mark CSP; a
+  stale/missing marker keeps the strict web CSP. `web_csp=None` emits no
+  CSP (health's API+separate-SPA-origin shape);
 - `hsts_behind_proxy=True` emits `Strict-Transport-Security` only when
   the client's connection arrived over https (`X-Forwarded-Proto`'s
   first — client-side — hop, else the ASGI scheme); HSTS otherwise
@@ -121,13 +123,29 @@ Contract cases 20 + 21; `tests/test_headers.py` proves them kit-side.
 
 ## Desktop / DIM hardening
 
-- The exchange exists only on desktop-identity entrypoints.
-- Shell-attached: `X-Shell-Token` (per-boot, secret-compared in
-  constant time) on every gated request.
-- Shell-less (dev): **loopback callers only** — a mis-bound dev server
-  cannot hand owner sessions to remote callers (403).
+- The exchange exists only on desktop-identity entrypoints and answers
+  404 before any cookie/credential/CSRF check on server/web or
+  authenticated desktop; open desktop with a valid session/refresh
+  cookie answers 403 (valid cookies untouched; stale/invalid auth
+  cookies cleared/ignored).
+- Shell-attached: boot-bound HttpOnly SameSite=Strict `<prefix>shell`
+  cookie (one-time process-memory codes, ~30 s TTL, single-use,
+  boot-bound) gates `session`/`management` routes; `public`/`bootstrap`
+  skip and `machine` bypasses only after credential verification. The
+  retired `?shell=` query and shell header are not accepted.
+- `POST /api/v1/auth/refresh` is exact `bootstrap_kind: refresh`:
+  refresh-only credential, body ignored, configured-origin `Origin`
+  equality (never `Host`; unconfigured server fails closed unless
+  loopback, desktop loopback accepted), cross-origin/`null` 403.
+- Shell-less (dev): exchange remains loopback peer+Host+code only — a
+  mis-bound dev server cannot hand owner sessions to remote callers
+  (403).
 - `local-boot` dies when the instance leaves `open`; mode flips are
   admin-only and never launch-time.
+- Route classes (`nx_auth.route_classes`, vendored canonical JSON):
+  normalization 400, mixed declarations fail boot, `/api` catch-all is
+  fail-closed 401, machine routes reject cookies/session JWTs (403),
+  management rejects device/machine tokens (403).
 
 ## Step-up
 

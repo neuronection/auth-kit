@@ -25,6 +25,18 @@ security test kit.
 pip install neuronection-auth-kit        # or: uv add neuronection-auth-kit
 ```
 
+Optional native-device/MCP OAuth extra (pinned `authlib==1.9.5` and
+`joserfc==1.8.0`, both BSD-3-Clause; no DPoP library):
+
+```bash
+pip install "neuronection-auth-kit[native-oauth]"  # or: uv add "neuronection-auth-kit[native-oauth]"
+```
+
+The extra reserves the dependency surface for the native-device/MCP
+OAuth module; that module lands separately. Dev/CI install
+`.[dev,native-oauth]` so `scripts/verify.sh` and `pip-audit` cover the
+pinned dependencies.
+
 ## Quick start
 
 ```python
@@ -32,7 +44,6 @@ from pathlib import Path
 
 from fastapi import FastAPI
 from nx_auth import AuthConfig, KeyRing, install
-from nx_auth.shell import generate_shell_secret
 from nx_auth.sqlalchemy_stores import (
     SqlInstanceStore, SqlProfileStore, SqlSessionStore, SqlUserStore, create_all,
 )
@@ -46,22 +57,55 @@ factory = sessionmaker(engine)
 app = FastAPI()
 kit = install(
     app,
-    config=AuthConfig(iss="myapp", identity_mode="server"),
+    config=AuthConfig(
+        iss="myapp",
+        identity_mode="server",
+        public_origin="https://app.example.com",  # resolved product base URL; never Host
+    ),
     ring=KeyRing.load_or_generate(Path("secret.key"), "APP"),
     users=SqlUserStore(factory),
     sessions=SqlSessionStore(factory),
     profiles=SqlProfileStore(factory),
     instance=SqlInstanceStore(factory),
-    shell_secret=generate_shell_secret(),   # desktop entrypoints only
+    step_up_mode="delta",
 )
 ```
 
-That mounts the contract's `/api/v1/auth/*` surface, the CSRF
-middleware, and the session dependencies (`get_current_user`,
-`require_admin`). Desktop entrypoints set
+That mounts the contract's `/api/v1/auth/*` surface, the route-class,
+shell/CSRF and session middleware, and the session dependencies
+(`get_current_user`, `require_admin`). Desktop entrypoints set
 `AuthConfig(identity_mode="desktop")` (or `APP_IDENTITY_MODE=desktop`)
 which additionally mounts `POST /api/v1/auth/desktop/exchange` — the
-per-boot, shell-secret-gated, zero-setup login.
+one-time-code, cookie-shell, zero-setup login (`kit.issue_shell_code()`
+is the server-side `js_api` seam; no `?shell=` URL or shell header is
+sent to the client).
+
+### Route classes and shell bootstrap (ADR-0088)
+
+`nx_auth.route_classes` loads and validates the vendored canonical
+`contracts/api-route-classes.json` (class list, precedence,
+normalization flags and bootstrap kinds; no Python duplicates) and
+exports the one classifier for products/extractors. Products declare
+`AuthConfig.route_rules` against the closed
+`session | machine | management | public | bootstrap` vocabulary
+(`bootstrap_kind: exchange | refresh`); exact beats longest prefix,
+non-root mount and the fail-closed `/api` catch-all, and malformed or
+mixed declarations fail boot. Runtime order is RouteClass →
+ShellGate → CSRF → SessionAuth.
+
+`POST /api/v1/auth/refresh` is exact `bootstrap` (`refresh`): only its
+scoped refresh cookie or Bearer refresh token is authority, any body is
+ignored, and a present `Origin` must match `public_origin` in
+server/web (or the loopback listener in desktop/local; an unconfigured
+server accepts loopback only). `POST /api/v1/auth/desktop/exchange` and
+`POST /api/v1/shell/exchange` are exact `bootstrap` (`exchange`):
+loopback peer + Host, JSON code body, same-origin loopback `Origin`
+(absent only for non-browser loopback), boot-bound HttpOnly
+SameSite=Strict shell + desktop CSP marker cookies. `desktop/exchange`
+answers 404 before any cookie/CSRF check on server/web or authenticated
+desktop, and 403 on open desktop with a currently valid session/refresh
+cookie; `shell/exchange` arms only shell/marker and never mints a
+session.
 
 ### Instance modes (the no-bypass rule)
 
@@ -79,12 +123,13 @@ only on `open` desktop instances; `demo` identities only on
 from nx_auth.testing import CONTRACT_CASES, make_test_app, csrf_headers, forge_token
 ```
 
-`CONTRACT_CASES` is the family's 18-case security checklist (token
+`CONTRACT_CASES` is the family's 24-case security checklist (token
 forgery/replay/expiry, lockout, cookie flags + CSRF, instance-mode
 bypasses and init rules, admin guard, demo rejection, key separation,
-boot guards, the §16 knob map, password-confirming actions). The kit's
-own suite proves every kit-reachable case; consumers re-run the
-product-level ones (profile binding, WS origin) in their repos.
+boot guards, the §16 knob map, password-confirming actions, route
+classes and shell bootstrap). The kit's own suite proves every
+kit-reachable case; consumers re-run the product-level ones (profile
+binding, WS origin) in their repos.
 
 ## Provider-delegation OAuth (opt-in)
 
@@ -214,7 +259,8 @@ disagreement):
 | §3/§12 provider-delegation OAuth | `oauth.py` | [oauth.md](docs/oauth.md) |
 | §9 user-client (Bearer) class | `deps.py`, `enforcement.py` | [enforcement.md](docs/enforcement.md) |
 | §10 cookies, CSRF, WS | `cookies.py`, `enforcement.py` | [tokens-and-cookies.md](docs/tokens-and-cookies.md), [enforcement.md](docs/enforcement.md) |
-| §11 shell gate | `shell.py`, `dim.py` | [desktop-mode.md](docs/desktop-mode.md) |
+| §11 shell gate | `shell.py`, `dim.py`, `route_classes.py` | [desktop-mode.md](docs/desktop-mode.md) |
+| ADR-0088 route classes / bootstrap | `route_classes.py`, `enforcement.py`, `shell.py` | [desktop-mode.md](docs/desktop-mode.md), [enforcement.md](docs/enforcement.md) |
 | §12 admin/self-service surface | `user_admin.py` | [endpoints.md](docs/endpoints.md) |
 | §13 demo rules | `instance.can_accept_demo`, `POST /auth/demo` | [identity-model.md](docs/identity-model.md) |
 | §15 profile binding (product layer) | `kit.ensure_profile` support | [enforcement.md](docs/enforcement.md) |
@@ -229,7 +275,7 @@ Detailed docs live in [`docs/`](docs/README.md):
 - [tokens-and-cookies.md](docs/tokens-and-cookies.md) — key separation, claims, cookies, CSRF, rotation
 - [endpoints.md](docs/endpoints.md) — the full route surface + error shapes
 - [enforcement.md](docs/enforcement.md) — middleware, `authenticate_session`, Bearer, WS
-- [desktop-mode.md](docs/desktop-mode.md) — DIM, shell gate, loopback rule
+- [desktop-mode.md](docs/desktop-mode.md) — DIM, cookie shell gate, one-time bootstrap, route classes
 - [security.md](docs/security.md) — passwords, lockout, rate limits, audit, threat model
 - [oauth.md](docs/oauth.md) — provider-delegation OAuth: PKCE, bind-state law, refresh, custody
 - [secrets.md](docs/secrets.md) — secret store + resolver: backends, precedence, sealed values, adoption

@@ -2,9 +2,10 @@
 
 Pins the H-matrix at the kit level: the family baseline on every
 response incl. static mounts (H1/H3), the web/desktop CSP split with
-`?shell=` marker gating (H2 — career's rule as family law), the
-no-CSP policy shape (health), conditional HSTS behind a TLS proxy, and
-per-route `X-Frame-Options` overrides.
+the server-set HttpOnly ``desktop_csp`` marker cookie gating (H2 —
+career's rule as family law; ``?shell=`` query markers never unlock
+eval), the no-CSP policy shape (health), conditional HSTS behind a TLS
+proxy, and per-route `X-Frame-Options` overrides.
 """
 
 from __future__ import annotations
@@ -104,53 +105,74 @@ def test_every_response_carries_the_family_baseline() -> None:
     assert b"strict-transport-security" not in headers
 
 
-def test_web_csp_is_strict_even_with_shell_shaped_query() -> None:
-    """H2 web half: nothing a browser can send unlocks eval — a marker
-    without the per-boot secret stays on the web CSP."""
+def test_web_csp_is_strict_even_with_shell_shaped_query_or_bad_cookie() -> None:
+    """H2 web half: nothing a browser can send unlocks eval — query markers
+    are inert and a missing/invalid marker cookie stays on the web CSP."""
     app = _wrapped(HeaderPolicy(desktop_csp=DESKTOP), marker=lambda value: value == "real")
-    for query in (b"", b"shell=", b"shell=not-the-token"):
+    for query in (b"", b"shell=", b"shell=real"):
         headers = _drive(app, _scope(query=query))
+        assert "unsafe-eval" not in headers[b"content-security-policy"].decode()
+    for cookie in ("", "nx_desktop_csp=not-the-token", "other=real"):
+        headers = _drive(app, _scope(headers=[("Cookie", cookie)]))
         assert "unsafe-eval" not in headers[b"content-security-policy"].decode()
 
 
-def test_valid_shell_marker_unlocks_the_desktop_csp() -> None:
-    """H2 desktop half: the desktop shell document (valid per-boot
-    marker) — and only it — serves the eval-capable variant."""
+def test_valid_desktop_csp_marker_cookie_unlocks_the_desktop_csp() -> None:
+    """H2 desktop half: the response carrying the valid server-set HttpOnly
+    marker cookie — and only it — serves the eval-capable variant."""
     app = _wrapped(HeaderPolicy(desktop_csp=DESKTOP), marker=lambda value: value == "real")
-    headers = _drive(app, _scope(query=b"shell=real"))
+    headers = _drive(app, _scope(headers=[("Cookie", "nx_desktop_csp=real")]))
     assert headers[b"content-security-policy"].decode() == DESKTOP
     assert "unsafe-eval" in headers[b"content-security-policy"].decode()
-    # Every other response on the same boot keeps the web CSP.
-    assert _drive(app, _scope(query=b""))[b"content-security-policy"].decode() == WEB
+    # Query alone never marks; every other response keeps the web CSP.
+    assert (
+        _drive(app, _scope(query=b"shell=real"))[b"content-security-policy"].decode()
+        == WEB
+    )
+    assert (
+        _drive(app, _scope(headers=[("Cookie", "nx_desktop_csp=other")]))[
+            b"content-security-policy"
+        ].decode()
+        == WEB
+    )
 
 
 def test_stale_marker_after_rotation_keeps_web_csp() -> None:
-    """The token is per-boot: after rotation the old marker is inert."""
+    """The marker is per-boot: after rotation the old cookie value is inert."""
     token = {"value": "boot-1"}
 
     def _marker(candidate: str | None) -> bool:
         return bool(candidate) and candidate == token["value"]
 
     app = _wrapped(HeaderPolicy(desktop_csp=DESKTOP), marker=_marker)
-    assert "unsafe-eval" in _drive(app, _scope(query=b"shell=boot-1"))[
-        b"content-security-policy"
-    ].decode()
+    assert (
+        "unsafe-eval"
+        in _drive(app, _scope(headers=[("Cookie", "nx_desktop_csp=boot-1")]))[
+            b"content-security-policy"
+        ].decode()
+    )
     token["value"] = "boot-2"
-    assert "unsafe-eval" not in _drive(app, _scope(query=b"shell=boot-1"))[
-        b"content-security-policy"
-    ].decode()
-    assert "unsafe-eval" in _drive(app, _scope(query=b"shell=boot-2"))[
-        b"content-security-policy"
-    ].decode()
+    assert (
+        "unsafe-eval"
+        not in _drive(app, _scope(headers=[("Cookie", "nx_desktop_csp=boot-1")]))[
+            b"content-security-policy"
+        ].decode()
+    )
+    assert (
+        "unsafe-eval"
+        in _drive(app, _scope(headers=[("Cookie", "nx_desktop_csp=boot-2")]))[
+            b"content-security-policy"
+        ].decode()
+    )
 
 
 def test_no_desktop_variant_never_serves_eval() -> None:
-    """A web-only product passes no desktop CSP — no marker can change
-    the response (health shape, and web deployments generally)."""
+    """A web-only product passes no desktop CSP — no marker cookie can
+    change the response (health shape, and web deployments generally)."""
     app = _wrapped(HeaderPolicy())
-    assert _drive(app, _scope(query=b"shell=anything"))[b"content-security-policy"] == (
-        WEB.encode()
-    )
+    assert _drive(
+        app, _scope(headers=[("Cookie", "nx_desktop_csp=anything")])
+    )[b"content-security-policy"] == (WEB.encode())
 
 
 # ------------------------------------------------------------- health shapes
