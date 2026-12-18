@@ -110,7 +110,13 @@ def _device_record(device_code: str, user_code: str, *, now: datetime = NOW) -> 
     )
 
 
-def _refresh_record(token: str, *, now: datetime = NOW, epoch: int = 1) -> RefreshFamilyRecord:
+def _refresh_record(
+    token: str,
+    *,
+    now: datetime = NOW,
+    epoch: int = 1,
+    dpop_jkt: str | None = None,
+) -> RefreshFamilyRecord:
     return new_refresh_family(
         user_id="user-1",
         client_id="native-1",
@@ -121,6 +127,7 @@ def _refresh_record(token: str, *, now: datetime = NOW, epoch: int = 1) -> Refre
         token=token,
         epoch=epoch,
         now=now,
+        dpop_jkt=dpop_jkt,
     )
 
 
@@ -284,9 +291,11 @@ def test_sqlite_reference_stores_roundtrip(tmp_path: Path) -> None:
     assert stores.device_codes.poll(device.device_code_hash, now=NOW).status == "denied"
 
     token = new_refresh_token()
-    family = _refresh_record(token)
+    family = _refresh_record(token, dpop_jkt="thumbprint-1")
     stores.refresh_families.create(family)
     assert stores.refresh_families.get_by_token_hash(family.current_token_hash) == family
+    stored_family = stores.refresh_families.get(family.family_id)
+    assert stored_family is not None and stored_family.dpop_jkt == "thumbprint-1"
     new_hash = hash_secret("new-token")
     rotated = stores.refresh_families.rotate_if_current(
         family.family_id,
@@ -468,6 +477,85 @@ def test_restore_marker_mismatch_bumps_epoch_and_rejects_old_artifacts(
     assert sqlite_ready.bumped is True
     assert sqlite_ready.epoch == 2
     sqlite_stores.close()
+
+
+def test_client_registry_requires_scopes_and_cimd_id_match() -> None:
+    with pytest.raises(ValueError):
+        AllowlistedClientRegistry(
+            [OAuthClientRecord(client_id="empty", name="Empty", redirect_uris=(), scopes=())]
+        )
+    with pytest.raises(ValueError):
+        AllowlistedClientRegistry(
+            [
+                OAuthClientRecord(
+                    client_id="wild", name="Wild", redirect_uris=(), scopes=("study.*",)
+                )
+            ]
+        )
+
+    class _Resolver:
+        def __init__(self, record: OAuthClientRecord) -> None:
+            self.record = record
+
+        def resolve(self, client_id: str) -> OAuthClientRecord | None:
+            del client_id
+            return self.record
+
+    requested = "https://client.example/app"
+    mismatched = OAuthClientRecord(
+        client_id="https://other.example/app",
+        name="Other",
+        redirect_uris=("http://127.0.0.1:43210/cb",),
+        scopes=("study.read",),
+    )
+    registry = AllowlistedClientRegistry(
+        cimd_resolver=_Resolver(mismatched),
+        cimd_allowed_hosts=("client.example",),
+    )
+    assert registry.get_client(requested) is None
+    matching = OAuthClientRecord(
+        client_id=requested,
+        name="Matching",
+        redirect_uris=("http://127.0.0.1:43210/cb",),
+        scopes=("study.read",),
+    )
+    registry_match = AllowlistedClientRegistry(
+        cimd_resolver=_Resolver(matching),
+        cimd_allowed_hosts=("client.example",),
+    )
+    assert registry_match.get_client(requested) == matching
+
+
+def test_ensure_epoch_ready_probes_revocation_and_replay_stores() -> None:
+    stores = InMemoryOAuthStores()
+    stores.epochs.initialize(now=NOW)
+    stores.revocations.available = False
+    with pytest.raises(StoreUnavailable):
+        ensure_epoch_ready(stores.epochs, stores.revocations, now=NOW)
+    stores.revocations.available = True
+    stores.replay.available = False
+    with pytest.raises(StoreUnavailable):
+        ensure_epoch_ready(
+            stores.epochs,
+            stores.revocations,
+            replay_store=stores.replay,
+            now=NOW,
+        )
+    stores.replay.available = True
+    ready = ensure_epoch_ready(
+        stores.epochs, stores.revocations, replay_store=stores.replay, now=NOW
+    )
+    assert ready.epoch == 1
+
+    fresh = InMemoryOAuthStores()
+    fresh.revocations.available = False
+    with pytest.raises(StoreUnavailable):
+        ensure_epoch_ready(
+            fresh.epochs,
+            fresh.revocations,
+            initialize_if_missing=True,
+            now=NOW,
+        )
 
 
 def test_epoch_mismatch_and_revocation_checks(tmp_path: Path) -> None:

@@ -107,6 +107,30 @@ def _reject_any_query(request: Request) -> None:
         )
 
 
+async def _read_limited_body(request: Request) -> bytes:
+    """Enforce MAX_BODY_BYTES before/while streaming (never buffer unbounded)."""
+    declared = request.headers.get("content-length")
+    if declared is not None:
+        try:
+            declared_length = int(declared)
+        except ValueError as error:
+            raise OAuthProtocolError(
+                "invalid_request", "invalid Content-Length", status=400
+            ) from error
+        if declared_length < 0:
+            raise OAuthProtocolError("invalid_request", "invalid Content-Length", status=400)
+        if declared_length > MAX_BODY_BYTES:
+            raise OAuthProtocolError("invalid_request", "request body too large", status=413)
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in request.stream():
+        total += len(chunk)
+        if total > MAX_BODY_BYTES:
+            raise OAuthProtocolError("invalid_request", "request body too large", status=413)
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
 async def _parse_params(
     request: Request, *, allow_json: bool = True, allow_query: bool = False
 ) -> dict[str, str]:
@@ -115,9 +139,7 @@ async def _parse_params(
     else:
         _reject_sensitive_query(request)
     content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
-    body = await request.body()
-    if len(body) > MAX_BODY_BYTES:
-        raise OAuthProtocolError("invalid_request", "request body too large", status=413)
+    body = await _read_limited_body(request)
     if not body:
         return {}
     if content_type == "application/x-www-form-urlencoded":
@@ -182,8 +204,20 @@ def _require_dpop_jkt(request: Request, service: OAuthService, *, url: str) -> s
     return result.jkt
 
 
-def build_oauth_router(service: OAuthService) -> APIRouter:
-    """Build all metadata + authorization-server routes for ``service``."""
+def build_oauth_router(service: OAuthService, *, remote_enabled: bool) -> APIRouter:
+    """Build metadata + AS routes; fail-closed unless enabled and epoch-ready.
+
+    Prefer :func:`mount_mcp_oauth` as the only mount path. Direct construction
+    requires an explicit ``remote_enabled=True`` and probes the service's
+    epoch/revocation/replay readiness before returning any routes.
+    """
+    if not remote_enabled:
+        raise McpOAuthError(
+            "remote_disabled",
+            "remote MCP OAuth is disabled (MCP_REMOTE_ENABLED=false)",
+            status=404,
+        )
+    service.check_ready()
     router = APIRouter(tags=["mcp-oauth"])
 
     @router.get(AUTHORIZATION_SERVER_PATH)
@@ -267,6 +301,7 @@ def build_oauth_router(service: OAuthService) -> APIRouter:
     @router.post(TOKEN_PATH)
     async def token_route(request: Request) -> JSONResponse:
         try:
+            service.rate_limit_public("token", request.client.host if request.client else None)
             params = await _parse_params(request, allow_json=True)
             grant_type = params.get("grant_type", "")
             client_id = params.get("client_id", "")
@@ -308,6 +343,9 @@ def build_oauth_router(service: OAuthService) -> APIRouter:
     @router.post(DEVICE_AUTHORIZATION_PATH)
     async def device_authorization_route(request: Request) -> JSONResponse:
         try:
+            service.rate_limit_public(
+                "device_authorization", request.client.host if request.client else None
+            )
             params = await _parse_params(request, allow_json=True)
             authorization = service.start_device_authorization(
                 client_id=params.get("client_id", ""),
@@ -323,6 +361,7 @@ def build_oauth_router(service: OAuthService) -> APIRouter:
     @router.post(REVOKE_PATH)
     async def revoke_route(request: Request) -> JSONResponse:
         try:
+            service.rate_limit_public("revoke", request.client.host if request.client else None)
             params = await _parse_params(request, allow_json=True)
             service.revoke(
                 token=params.get("token", ""),
@@ -349,7 +388,18 @@ def build_oauth_router(service: OAuthService) -> APIRouter:
                 if values
             }
             preview: dict[str, Any] | None = None
-            if "client_id" in query:
+            if query.get("user_code"):
+                device_preview = service.preview_device_consent(query["user_code"])
+                preview = {
+                    "kind": "device",
+                    "client_id": device_preview.client_id,
+                    "client_name": device_preview.client_name,
+                    "scope": list(device_preview.scope),
+                    "resource": device_preview.resource,
+                    "status": device_preview.status,
+                    "expires_at": device_preview.expires_at.isoformat(),
+                }
+            elif "client_id" in query:
                 validated = service.validate_authorization_request(query)
                 client = service.clients.get_client(validated.client_id)
                 preview = {
@@ -370,6 +420,8 @@ def build_oauth_router(service: OAuthService) -> APIRouter:
             preview_html = ""
             if preview is not None:
                 preview_html = (
+                    "<p>Only approve if you started this connection. Check the "
+                    "client name and requested scope.</p>"
                     f"<p>Client: {html.escape(str(preview['client_name']))}</p>"
                     f"<p>Scope: {html.escape(' '.join(preview['scope']))}</p>"
                 )
@@ -443,7 +495,7 @@ def build_oauth_router(service: OAuthService) -> APIRouter:
     return router
 
 
-def mcp_oauth_route_rules(*, remote_enabled: bool = True) -> tuple[dict[str, str], ...]:
+def mcp_oauth_route_rules(*, remote_enabled: bool = False) -> tuple[dict[str, str], ...]:
     """Route-class declarations for the module's public/session surface."""
     if not remote_enabled:
         return ()
@@ -472,10 +524,9 @@ def mount_mcp_oauth(
     if not enabled:
         return False
     try:
-        service.check_ready()
+        app.include_router(build_oauth_router(service, remote_enabled=True))
     except StoreUnavailable as error:
         raise EpochNotReady(str(error)) from error
-    app.include_router(build_oauth_router(service))
     return True
 
 

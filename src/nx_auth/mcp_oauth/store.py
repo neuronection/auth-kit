@@ -125,6 +125,7 @@ class RefreshFamilyRecord:
     epoch: int
     revoked_at: datetime | None = None
     revoked_reason: str | None = None
+    dpop_jkt: str | None = None
 
 
 @dataclass(frozen=True)
@@ -284,8 +285,14 @@ def _validate_client(record: OAuthClientRecord) -> OAuthClientRecord:
         raise ValueError("client_id is required")
     if not record.name.strip():
         raise ValueError("client name is required")
-    if "*" in record.scopes or any(scope.endswith(".*") for scope in record.scopes):
+    if not record.scopes:
+        raise ValueError("client scopes are required (no implicit all-scope grant)")
+    if not record.grant_types:
+        raise ValueError("client grant_types are required")
+    if "*" in record.scopes or any("*" in scope or scope.endswith(".*") for scope in record.scopes):
         raise ValueError("wildcard scopes are forbidden")
+    if len(set(record.scopes)) != len(record.scopes):
+        raise ValueError("duplicate client scope")
     return record
 
 
@@ -343,9 +350,15 @@ class AllowlistedClientRegistry:
             if host not in self.cimd_allowed_hosts:
                 return None
         resolved = self.cimd_resolver.resolve(client_id)
-        if resolved is None:
+        if resolved is None or not resolved.enabled:
             return None
-        return _validate_client(resolved) if resolved.enabled else None
+        try:
+            validated = _validate_client(resolved)
+        except ValueError:
+            return None
+        if validated.client_id != client_id:
+            return None
+        return validated
 
 
 # ---------------------------------------------------------------------------
@@ -1159,7 +1172,8 @@ class SqliteRefreshFamilyStore(_SqliteBase):
                 "scope TEXT NOT NULL, resource TEXT NOT NULL, issuer TEXT NOT NULL,"
                 "created_at REAL NOT NULL, absolute_expires_at REAL NOT NULL,"
                 "expires_at REAL NOT NULL, current_token_hash TEXT NOT NULL,"
-                "epoch INTEGER NOT NULL, revoked_at REAL, revoked_reason TEXT)",
+                "epoch INTEGER NOT NULL, revoked_at REAL, revoked_reason TEXT,"
+                "dpop_jkt TEXT)",
                 "CREATE TABLE IF NOT EXISTS mcp_refresh_tokens ("
                 "token_hash TEXT PRIMARY KEY, family_id TEXT NOT NULL)",
             )
@@ -1193,6 +1207,7 @@ class SqliteRefreshFamilyStore(_SqliteBase):
             revoked_reason=(
                 str(row["revoked_reason"]) if row["revoked_reason"] is not None else None
             ),
+            dpop_jkt=str(row["dpop_jkt"]) if row["dpop_jkt"] is not None else None,
         )
 
     def create(self, record: RefreshFamilyRecord) -> None:
@@ -1204,7 +1219,8 @@ class SqliteRefreshFamilyStore(_SqliteBase):
                     "INSERT INTO mcp_refresh_families (family_id, user_id, client_id, "
                     "binding_id, scope, resource, issuer, created_at, "
                     "absolute_expires_at, expires_at, current_token_hash, epoch, "
-                    "revoked_at, revoked_reason) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    "revoked_at, revoked_reason, dpop_jkt) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (
                         record.family_id,
                         record.user_id,
@@ -1220,6 +1236,7 @@ class SqliteRefreshFamilyStore(_SqliteBase):
                         record.epoch,
                         _ts(record.revoked_at) if record.revoked_at else None,
                         record.revoked_reason,
+                        record.dpop_jkt,
                     ),
                 )
                 for token_hash in record.token_hashes:
@@ -1701,6 +1718,22 @@ class SqliteOAuthStores:
 # ---------------------------------------------------------------------------
 
 
+def _probe_ready_stores(
+    revocation_store: RevocationStore,
+    replay_store: ReplayStore | None,
+    *,
+    epoch: int,
+) -> None:
+    try:
+        revocation_store.is_epoch_revoked(epoch)
+        if replay_store is not None:
+            replay_store.is_claimed("epoch-probe", f"epoch-{epoch}")
+    except StoreUnavailable:
+        raise
+    except Exception as error:
+        raise StoreUnavailable(f"boot store probe unavailable: {error}") from error
+
+
 def ensure_epoch_ready(
     epoch_store: EpochStore,
     revocation_store: RevocationStore,
@@ -1710,6 +1743,7 @@ def ensure_epoch_ready(
     initialize_if_missing: bool = False,
     now: datetime | None = None,
     also_revoke: Callable[[], None] | None = None,
+    replay_store: ReplayStore | None = None,
 ) -> EpochReady:
     """Mandatory boot/serve hook before mounting/serving MCP routes or AS.
 
@@ -1730,6 +1764,7 @@ def ensure_epoch_ready(
             revocation_store.revoke_all("initialized", before_epoch=epoch)
             if also_revoke is not None:
                 also_revoke()
+            _probe_ready_stores(revocation_store, replay_store, epoch=epoch)
             return EpochReady(epoch=epoch, initialized=True)
         epoch = epoch_store.current_epoch()
     except StoreUnavailable:
@@ -1750,6 +1785,7 @@ def ensure_epoch_ready(
         bumped = True
     if bumped and also_revoke is not None:
         also_revoke()
+    _probe_ready_stores(revocation_store, replay_store, epoch=epoch)
     return EpochReady(epoch=epoch, bumped=bumped)
 
 
@@ -1759,6 +1795,7 @@ def initialize_epoch_store(
     *,
     restore_marker: str = "boot:1",
     now: datetime | None = None,
+    replay_store: ReplayStore | None = None,
 ) -> EpochReady:
     """Explicit fresh-install initialization (product-owned boot step)."""
     moment = utc_now(now)
@@ -1766,6 +1803,7 @@ def initialize_epoch_store(
     if epoch_store.restore_marker() is None:
         epoch_store.set_restore_marker(restore_marker)
     revocation_store.revoke_all("initialized", before_epoch=epoch)
+    _probe_ready_stores(revocation_store, replay_store, epoch=epoch)
     return EpochReady(epoch=epoch, initialized=True)
 
 
@@ -1792,6 +1830,7 @@ def new_refresh_family(
     now: datetime,
     rolling_days: int = 30,
     absolute_days: int = 30,
+    dpop_jkt: str | None = None,
 ) -> RefreshFamilyRecord:
     if absolute_days > 30 or rolling_days > absolute_days:
         raise ValueError("refresh family caps must satisfy rolling <= absolute <= 30 days")
@@ -1810,6 +1849,7 @@ def new_refresh_family(
         current_token_hash=token_hash,
         token_hashes=(token_hash,),
         epoch=epoch,
+        dpop_jkt=dpop_jkt,
     )
 
 

@@ -50,6 +50,7 @@ from nx_auth.mcp_oauth.store import (
     EpochStore,
     OAuthClientGrantStore,
     OAuthClientRecord,
+    RefreshFamilyRecord,
     RefreshFamilyStore,
     ReplayStore,
     RevocationStore,
@@ -75,6 +76,8 @@ AUTH_CODE_TTL_SECONDS = 300
 DEVICE_CODE_TTL_SECONDS = 600
 DEVICE_INTERVAL_SECONDS = 5
 MAX_REFRESH_ABSOLUTE_DAYS = 30
+AUTHORIZATION_CODE_GRANT = "authorization_code"
+REFRESH_TOKEN_GRANT = "refresh_token"
 _PKCE_VERIFIER_RE = re.compile(r"^[A-Za-z0-9\-._~]{43,128}$")
 _PKCE_CHALLENGE_RE = re.compile(r"^[A-Za-z0-9_-]{43}$")
 _USER_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
@@ -314,6 +317,8 @@ class OAuthService:
         device_rate_per_minute: int = 20,
         token_rate_per_minute: int = 120,
         consent_rate_per_minute: int = 10,
+        public_rate_per_minute: int = 300,
+        rate_limit_hook: Callable[[str, str], tuple[bool, int]] | None = None,
     ) -> None:
         self.issuer = normalize_issuer(issuer)
         self.resource = canonical_resource(self.issuer)
@@ -351,6 +356,8 @@ class OAuthService:
         self._device_limiter = RateLimiter(per_minute=device_rate_per_minute)
         self._token_limiter = RateLimiter(per_minute=token_rate_per_minute)
         self._consent_limiter = RateLimiter(per_minute=consent_rate_per_minute)
+        self._public_limiter = RateLimiter(per_minute=public_rate_per_minute)
+        self.rate_limit_hook = rate_limit_hook
         self._lock = threading.Lock()
 
     # -- helpers ---------------------------------------------------------
@@ -359,11 +366,22 @@ class OAuthService:
         return _utcnow(self._clock())
 
     def check_ready(self) -> int:
-        """Fail-closed boot/serve check: epoch store must be initialized."""
-        return self._current_epoch()
+        """Fail-closed boot/serve check: epoch, revocation and replay stores."""
+        epoch = self._current_epoch()
+        try:
+            self.revocations.is_epoch_revoked(epoch)
+            self.replay.is_claimed("epoch-probe", f"epoch-{epoch}")
+        except StoreUnavailable:
+            raise
+        except Exception as error:
+            raise StoreUnavailable(f"boot store probe unavailable: {error}") from error
+        return epoch
 
-    def _rate_limit(self, limiter: RateLimiter, key: str) -> None:
-        allowed, retry = limiter.allow(key)
+    def _rate_limit(self, limiter: RateLimiter, key: str, *, bucket: str = "oauth") -> None:
+        if self.rate_limit_hook is not None:
+            allowed, retry = self.rate_limit_hook(bucket, key)
+        else:
+            allowed, retry = limiter.allow(key)
         if not allowed:
             raise OAuthProtocolError(
                 "too_many_requests",
@@ -371,6 +389,28 @@ class OAuthService:
                 status=429,
                 headers={"Retry-After": str(retry)},
             )
+
+    def rate_limit_public(self, endpoint: str, client_host: str | None) -> None:
+        """Per-IP gate for public OAuth endpoints before body parsing."""
+        host = (client_host or "unknown").strip()[:128] or "unknown"
+        self._rate_limit(
+            self._public_limiter,
+            f"public:{endpoint}:{host}",
+            bucket="public",
+        )
+
+    @staticmethod
+    def _validate_client_id_shape(client_id: str) -> None:
+        if (
+            not isinstance(client_id, str)
+            or not client_id
+            or len(client_id) > 512
+            or any(
+                ord(character) < 0x20 or ord(character) == 0x7F or character.isspace()
+                for character in client_id
+            )
+        ):
+            raise OAuthProtocolError("invalid_client", "invalid client_id", status=400)
 
     def _current_epoch(self) -> int:
         try:
@@ -391,8 +431,7 @@ class OAuthService:
         return f"binding:{user_id}:{client_id}"
 
     def _check_client(self, client_id: str) -> OAuthClientRecord:
-        if not isinstance(client_id, str) or not client_id:
-            raise OAuthProtocolError("invalid_client", "client_id is required", status=400)
+        self._validate_client_id_shape(client_id)
         try:
             client = self.clients.get_client(client_id)
         except StoreUnavailable:
@@ -403,12 +442,21 @@ class OAuthService:
             raise OAuthProtocolError("invalid_client", "unknown or disabled client", status=400)
         return client
 
+    @staticmethod
+    def _require_grant(client: OAuthClientRecord, grant_type: str) -> None:
+        if grant_type not in client.grant_types:
+            raise OAuthProtocolError(
+                "unauthorized_client",
+                f"client is not allowed grant {grant_type}",
+                status=400,
+            )
+
     def _check_scope(self, client: OAuthClientRecord, scope: str) -> tuple[str, ...]:
         try:
             scopes = parse_scope(scope, allowed=self.allowed_scopes)
         except ValueError as error:
             raise OAuthProtocolError("invalid_scope", str(error), status=400) from error
-        client_scopes = set(client.scopes) if client.scopes else set(self.allowed_scopes)
+        client_scopes = set(client.scopes)
         disallowed = [item for item in scopes if item not in client_scopes]
         if disallowed:
             raise OAuthProtocolError(
@@ -463,6 +511,7 @@ class OAuthService:
             resource=resource,
             ttl_seconds=self.access_ttl_seconds,
             cnf_jkt=dpop_jkt,
+            epoch=epoch,
             now=now,
         )
         refresh_token = new_refresh_token()
@@ -478,6 +527,7 @@ class OAuthService:
             now=now,
             rolling_days=self.refresh_rolling_days,
             absolute_days=self.refresh_absolute_days,
+            dpop_jkt=dpop_jkt,
         )
         self.refresh_families.create(family)
         return TokenPair(
@@ -525,6 +575,7 @@ class OAuthService:
                 "unsupported_response_type", "response_type must be code", status=400
             )
         client = self._check_client(str(params.get("client_id", "")))
+        self._require_grant(client, AUTHORIZATION_CODE_GRANT)
         redirect_uri = str(params.get("redirect_uri", ""))
         self._check_redirect(client, redirect_uri)
         state = params.get("state")
@@ -631,8 +682,10 @@ class OAuthService:
         now: datetime | None = None,
         dpop_jkt: str | None = None,
     ) -> TokenPair:
+        self._validate_client_id_shape(client_id)
         self._rate_limit(self._token_limiter, f"token:code:{client_id}")
         client = self._check_client(client_id)
+        self._require_grant(client, AUTHORIZATION_CODE_GRANT)
         if not isinstance(code, str) or not code:
             raise OAuthProtocolError("invalid_request", "code is required", status=400)
         moment = now if now is not None else self.now()
@@ -675,8 +728,10 @@ class OAuthService:
         resource: str | None = None,
         now: datetime | None = None,
     ) -> DeviceAuthorization:
+        self._validate_client_id_shape(client_id)
         self._rate_limit(self._device_limiter, f"device:{client_id}")
         client = self._check_client(client_id)
+        self._require_grant(client, DEVICE_CODE_GRANT_TYPE)
         scopes = self._check_scope(client, scope)
         resource_value = self._check_resource(resource)
         moment = now if now is not None else self.now()
@@ -769,8 +824,10 @@ class OAuthService:
         now: datetime | None = None,
         dpop_jkt: str | None = None,
     ) -> TokenPair:
+        self._validate_client_id_shape(client_id)
         self._rate_limit(self._token_limiter, f"token:device:{client_id}")
-        self._check_client(client_id)
+        client = self._check_client(client_id)
+        self._require_grant(client, DEVICE_CODE_GRANT_TYPE)
         if not isinstance(device_code, str) or not device_code:
             raise OAuthProtocolError("invalid_request", "device_code is required", status=400)
         moment = now if now is not None else self.now()
@@ -818,6 +875,11 @@ class OAuthService:
 
     # -- refresh families ------------------------------------------------
 
+    def _refresh_context_valid(self, family: RefreshFamilyRecord) -> bool:
+        if family.issuer != self.issuer or family.resource != self.resource:
+            return False
+        return not self.revocations.is_revoked("binding", family.binding_id)
+
     def refresh(
         self,
         *,
@@ -826,8 +888,10 @@ class OAuthService:
         now: datetime | None = None,
         dpop_jkt: str | None = None,
     ) -> TokenPair:
+        self._validate_client_id_shape(client_id)
         self._rate_limit(self._token_limiter, f"token:refresh:{client_id}")
-        self._check_client(client_id)
+        client = self._check_client(client_id)
+        self._require_grant(client, REFRESH_TOKEN_GRANT)
         if not isinstance(refresh_token, str) or not refresh_token:
             raise OAuthProtocolError("invalid_grant", "refresh_token is required", status=400)
         if "." in refresh_token and refresh_token.count(".") == 2:
@@ -842,6 +906,13 @@ class OAuthService:
             raise StoreUnavailable(f"refresh store unavailable: {error}") from error
         if family is None or family.client_id != client_id:
             raise OAuthProtocolError("invalid_grant", "invalid refresh token", status=400)
+        if not self._refresh_context_valid(family):
+            self.refresh_families.revoke(family.family_id, reason="binding_revoked", now=moment)
+            raise OAuthProtocolError(
+                "invalid_grant", "binding revoked or refresh context mismatch", status=400
+            )
+        if dpop_jkt != family.dpop_jkt:
+            raise OAuthProtocolError("invalid_grant", "DPoP refresh binding mismatch", status=400)
         if family.revoked_at is not None:
             raise OAuthProtocolError("invalid_grant", "refresh family revoked", status=400)
         if self.revocations.is_revoked("refresh_family", family.family_id, epoch=family.epoch):
@@ -879,6 +950,16 @@ class OAuthService:
                 "invalid_grant", "invalid or expired refresh token", status=400
             )
         updated = rotated.record
+        if not self._refresh_context_valid(updated):
+            self.refresh_families.revoke(updated.family_id, reason="binding_revoked", now=moment)
+            raise OAuthProtocolError(
+                "invalid_grant", "binding revoked or refresh context mismatch", status=400
+            )
+        if dpop_jkt != updated.dpop_jkt:
+            self.refresh_families.revoke(
+                updated.family_id, reason="dpop_binding_mismatch", now=moment
+            )
+            raise OAuthProtocolError("invalid_grant", "DPoP refresh binding mismatch", status=400)
         if self.revocations.is_revoked("refresh_family", updated.family_id, epoch=updated.epoch):
             self.refresh_families.revoke(updated.family_id, reason="revoked", now=moment)
             raise OAuthProtocolError("invalid_grant", "refresh family revoked", status=400)
@@ -897,6 +978,7 @@ class OAuthService:
             resource=updated.resource,
             ttl_seconds=self.access_ttl_seconds,
             cnf_jkt=dpop_jkt,
+            epoch=updated.epoch,
             now=moment,
         )
         return TokenPair(
@@ -937,6 +1019,8 @@ class OAuthService:
         token_type_hint: str | None = None,
         now: datetime | None = None,
     ) -> None:
+        if client_id:
+            self._validate_client_id_shape(client_id)
         self._rate_limit(self._token_limiter, f"revoke:{client_id or 'anonymous'}")
         if not isinstance(token, str) or not token:
             return
@@ -991,7 +1075,9 @@ class OAuthService:
             allowed_scopes=self.allowed_scopes,
             now=moment,
             replay_store=self.replay if replay else None,
+            dpop_replay_store=self.replay,
             revocation_store=self.revocations if revocation else None,
+            epoch_store=self.epochs,
             expected_binding_id=expected_binding_id,
             dpop_required=self.dpop_required,
             dpop_proof=dpop_proof,

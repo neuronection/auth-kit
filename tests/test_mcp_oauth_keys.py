@@ -144,6 +144,10 @@ def test_weak_curves_and_symmetric_material_rejected(tmp_path: Path) -> None:
         )
 
 
+def _until(days: int) -> str:
+    return (NOW + timedelta(days=days)).isoformat()
+
+
 def test_duplicate_kid_and_duplicate_material_rejected() -> None:
     private = _private_dict()
     env_same_kid = {
@@ -151,6 +155,7 @@ def test_duplicate_kid_and_duplicate_material_rejected() -> None:
         "APP_MCP_SIGNING_KEY_PREVIOUS": json.dumps(_private_dict()),
         "APP_MCP_SIGNING_KID": "same",
         "APP_MCP_SIGNING_KID_PREVIOUS": "same",
+        "APP_MCP_SIGNING_KEY_PREVIOUS_UNTIL": _until(30),
     }
     with pytest.raises(McpSigningKeyError) as info:
         McpSigningKeys.from_env("APP", env=env_same_kid, now=NOW)
@@ -161,6 +166,7 @@ def test_duplicate_kid_and_duplicate_material_rejected() -> None:
         "APP_MCP_SIGNING_KEY_PREVIOUS": json.dumps(private),
         "APP_MCP_SIGNING_KID": "k2",
         "APP_MCP_SIGNING_KID_PREVIOUS": "k1",
+        "APP_MCP_SIGNING_KEY_PREVIOUS_UNTIL": _until(30),
     }
     with pytest.raises(McpSigningKeyError) as info:
         McpSigningKeys.from_env("APP", env=env_same_material, now=NOW)
@@ -206,6 +212,7 @@ def test_env_precedence_over_file_and_previous_verifies() -> None:
         "APP_MCP_SIGNING_KID": "new",
         "APP_MCP_SIGNING_KEY_PREVIOUS": json.dumps(old_private),
         "APP_MCP_SIGNING_KID_PREVIOUS": "old",
+        "APP_MCP_SIGNING_KEY_PREVIOUS_UNTIL": _until(30),
     }
     keys = McpSigningKeys.from_env("APP", env=env, now=NOW)
     assert keys is not None
@@ -228,8 +235,9 @@ def test_unknown_kid_is_401_and_previous_expires() -> None:
         "APP_MCP_SIGNING_KID": "new",
         "APP_MCP_SIGNING_KEY_PREVIOUS": json.dumps(old_private),
         "APP_MCP_SIGNING_KID_PREVIOUS": "old",
+        "APP_MCP_SIGNING_KEY_PREVIOUS_UNTIL": _until(1),
     }
-    keys = McpSigningKeys.from_env("APP", env=env, now=NOW, overlap_days=1)
+    keys = McpSigningKeys.from_env("APP", env=env, now=NOW)
     assert keys is not None
     old_keys = McpSigningKeys(active_kid="old", active_key=_import_ec(old_private))
     old_token = _token(old_keys)
@@ -288,3 +296,72 @@ def test_rotation_adds_previous_drops_after_overlap_and_removes_epochs() -> None
     assert epochs.current_epoch() == 2
     assert revocations.is_epoch_revoked(1) is True
     assert revocations.is_epoch_revoked(2) is False
+
+
+def test_env_previous_requires_fixed_expiry_and_expires_across_reloads() -> None:
+    old_private = _private_dict()
+    new_private = _private_dict()
+    base_env = {
+        "APP_MCP_SIGNING_KEY": json.dumps(new_private),
+        "APP_MCP_SIGNING_KID": "new",
+        "APP_MCP_SIGNING_KEY_PREVIOUS": json.dumps(old_private),
+        "APP_MCP_SIGNING_KID_PREVIOUS": "old",
+    }
+    with pytest.raises(McpSigningKeyError) as info:
+        McpSigningKeys.from_env("APP", env=base_env, now=NOW)
+    assert info.value.code == "missing_overlap_expiry"
+
+    too_far = base_env | {"APP_MCP_SIGNING_KEY_PREVIOUS_UNTIL": _until(31)}
+    with pytest.raises(McpSigningKeyError) as info:
+        McpSigningKeys.from_env("APP", env=too_far, now=NOW)
+    assert info.value.code == "weak_overlap"
+
+    bad_until = base_env | {"APP_MCP_SIGNING_KEY_PREVIOUS_UNTIL": "not-a-timestamp"}
+    with pytest.raises(McpSigningKeyError):
+        McpSigningKeys.from_env("APP", env=bad_until, now=NOW)
+
+    fixed_env = base_env | {"APP_MCP_SIGNING_KEY_PREVIOUS_UNTIL": _until(1)}
+    loaded = McpSigningKeys.from_env("APP", env=fixed_env, now=NOW)
+    assert loaded is not None
+    old_keys = McpSigningKeys(active_kid="old", active_key=_import_ec(old_private))
+    old_token = _token(old_keys)
+    assert (
+        verify_mcp_access_token(
+            loaded, old_token, issuer=ISSUER, allowed_scopes=("study.read",), now=NOW
+        ).subject
+        == "user-1"
+    )
+    # A restart after the fixed overlap expiry must not extend trust again.
+    reloaded = McpSigningKeys.from_env("APP", env=fixed_env, now=NOW + timedelta(days=2))
+    assert reloaded is not None
+    reloaded_jwks = reloaded.public_jwks(now=NOW + timedelta(days=2))
+    assert [entry["kid"] for entry in reloaded_jwks["keys"]] == ["new"]
+    with pytest.raises(McpTokenError) as expired_info:
+        verify_mcp_access_token(
+            reloaded,
+            old_token,
+            issuer=ISSUER,
+            allowed_scopes=("study.read",),
+            now=NOW + timedelta(days=2),
+        )
+    assert expired_info.value.code == "unknown_kid"
+
+
+def test_rotation_rejects_bad_curve_and_duplicate_without_mutating() -> None:
+    p384 = jwk.generate_key("EC", "P-384")
+    with pytest.raises(McpSigningKeyError) as info:
+        McpSigningKeys(active_kid="bad", active_key=p384)
+    assert info.value.code == "weak_key"
+
+    keys = McpSigningKeys.generate(kid="k1", now=NOW)
+    with pytest.raises(McpSigningKeyError) as info:
+        keys.rotate(p384, "k2", now=NOW)
+    assert info.value.code == "weak_key"
+    assert keys.active_kid == "k1"
+    assert [entry["kid"] for entry in keys.public_jwks(now=NOW)["keys"]] == ["k1"]
+
+    with pytest.raises(McpSigningKeyError) as info:
+        keys.rotate(keys.active_key, "k2", now=NOW)
+    assert info.value.code == "duplicate_key"
+    assert keys.active_kid == "k1"
+    assert [entry["kid"] for entry in keys.public_jwks(now=NOW)["keys"]] == ["k1"]

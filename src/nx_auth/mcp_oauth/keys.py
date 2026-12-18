@@ -199,19 +199,23 @@ class McpSigningKeys:
         self._previous: tuple[_KeyEntry, ...] = tuple(previous)
         self._validate_distinct()
 
+    @staticmethod
+    def _validate_key(key: Any, label: str) -> None:
+        if not getattr(key, "is_private", False):
+            raise McpSigningKeyError("malformed_key", f"{label} has no private material")
+        if getattr(key, "key_type", None) != "EC" or getattr(key, "curve_name", None) != "P-256":
+            raise McpSigningKeyError("weak_key", f"{label} must be an ES256 (P-256) key")
+
     def _validate_distinct(self) -> None:
         entries = (self._active, *self._previous)
+        for entry in entries:
+            self._validate_key(entry.key, f"key {entry.kid!r}")
         kids = [entry.kid for entry in entries]
         if len(set(kids)) != len(kids):
             raise McpSigningKeyError("duplicate_key", "duplicate MCP signing kid")
         thumbprints = [self._thumbprint(entry.key) for entry in entries]
         if len(set(thumbprints)) != len(thumbprints):
             raise McpSigningKeyError("duplicate_key", "duplicate MCP signing key material")
-        for entry in entries:
-            if not getattr(entry.key, "is_private", False):
-                raise McpSigningKeyError(
-                    "malformed_key", f"key {entry.kid!r} has no private material"
-                )
 
     @staticmethod
     def _thumbprint(key: Any) -> str:
@@ -353,9 +357,16 @@ class McpSigningKeys:
             overlap_until=moment + timedelta(days=days),
             created_at=self._active.created_at,
         )
-        self._previous = (*kept, old_active)
-        self._active = _KeyEntry(kid=new_kid, key=new_key, created_at=moment)
-        self._validate_distinct()
+        # Validate the complete prospective key set before mutating state, so
+        # a malformed/duplicate rotation leaves the current keys intact.
+        trial = McpSigningKeys(
+            active_kid=new_kid,
+            active_key=new_key,
+            previous=(*kept, old_active),
+            overlap_days=self.overlap_days,
+        )
+        self._previous = trial._previous
+        self._active = trial._active
         return tuple(dropped)
 
     def remove(
@@ -467,7 +478,14 @@ class McpSigningKeys:
         previous_raw = values.get(f"{prefix}_MCP_SIGNING_KEY_PREVIOUS", "")
         active_kid = values.get(f"{prefix}_MCP_SIGNING_KID", "").strip()
         previous_kid = values.get(f"{prefix}_MCP_SIGNING_KID_PREVIOUS", "").strip()
-        if not active_raw and not previous_raw and not active_kid and not previous_kid:
+        previous_until_raw = values.get(f"{prefix}_MCP_SIGNING_KEY_PREVIOUS_UNTIL", "").strip()
+        if (
+            not active_raw
+            and not previous_raw
+            and not active_kid
+            and not previous_kid
+            and not previous_until_raw
+        ):
             return None
         if not active_raw:
             raise McpSigningKeyError(
@@ -481,7 +499,27 @@ class McpSigningKeys:
         if not active_kid:
             active_kid = f"mcp-{_jwk.thumbprint(_public_dict(active_key))[:12]}"
         previous: list[_KeyEntry] = []
+        if previous_until_raw and not previous_raw:
+            raise McpSigningKeyError(
+                "malformed_key",
+                f"{prefix}_MCP_SIGNING_KEY_PREVIOUS_UNTIL requires previous key material",
+            )
         if previous_raw:
+            if not previous_until_raw:
+                raise McpSigningKeyError(
+                    "missing_overlap_expiry",
+                    f"{prefix}_MCP_SIGNING_KEY_PREVIOUS_UNTIL is required with "
+                    f"{prefix}_MCP_SIGNING_KEY_PREVIOUS (fixed ISO expiry, ≤30 days)",
+                )
+            overlap_until = _parse_iso(
+                previous_until_raw,
+                f"{prefix}_MCP_SIGNING_KEY_PREVIOUS_UNTIL",
+            )
+            if overlap_until > moment + timedelta(days=MAX_OVERLAP_DAYS):
+                raise McpSigningKeyError(
+                    "weak_overlap",
+                    f"previous key overlap_until exceeds {MAX_OVERLAP_DAYS} days",
+                )
             previous_key = _private_jwk_from_material(
                 previous_raw, label=f"{prefix}_MCP_SIGNING_KEY_PREVIOUS"
             )
@@ -491,7 +529,7 @@ class McpSigningKeys:
                 _KeyEntry(
                     kid=previous_kid,
                     key=previous_key,
-                    overlap_until=moment + timedelta(days=overlap_days),
+                    overlap_until=overlap_until,
                     created_at=moment,
                 )
             )

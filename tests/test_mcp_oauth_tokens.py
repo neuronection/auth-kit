@@ -19,6 +19,7 @@ from nx_auth.cookies import cookie_names
 from nx_auth.install import _default_route_rules
 from nx_auth.mcp_oauth import (
     CANONICAL_MCP_PATH,
+    FUTURE_IAT_SKEW_SECONDS,
     STUDY_SCOPES,
     InMemoryOAuthStores,
     McpSigningKeys,
@@ -164,7 +165,78 @@ def test_access_jwt_exact_claims_es256_and_key_separation() -> None:
         )
 
 
-def test_access_token_ttl_and_scope_guards() -> None:
+def test_future_iat_small_skew_boundary() -> None:
+    keys = McpSigningKeys.generate(kid="k1", now=NOW)
+    token = _token(keys, now=NOW)
+    assert FUTURE_IAT_SKEW_SECONDS == 60
+    assert (
+        verify_mcp_access_token(
+            keys,
+            token,
+            issuer=ISSUER,
+            allowed_scopes=STUDY_SCOPES,
+            now=NOW - timedelta(seconds=60),
+        ).subject
+        == "user-1"
+    )
+    with pytest.raises(McpTokenError) as info:
+        verify_mcp_access_token(
+            keys,
+            token,
+            issuer=ISSUER,
+            allowed_scopes=STUDY_SCOPES,
+            now=NOW - timedelta(seconds=61),
+        )
+    assert info.value.code == "invalid_token"
+    assert info.value.description == "iat is too far in the future"
+    # Future-issued token: 60s ahead accepted, 61s rejected.
+    ahead_60 = _token(keys, now=NOW + timedelta(seconds=60))
+    assert (
+        verify_mcp_access_token(
+            keys, ahead_60, issuer=ISSUER, allowed_scopes=STUDY_SCOPES, now=NOW
+        ).subject
+        == "user-1"
+    )
+    ahead_61 = _token(keys, now=NOW + timedelta(seconds=61))
+    with pytest.raises(McpTokenError):
+        verify_mcp_access_token(keys, ahead_61, issuer=ISSUER, allowed_scopes=STUDY_SCOPES, now=NOW)
+
+
+def test_direct_helpers_default_to_closed_scopes() -> None:
+    keys = McpSigningKeys.generate(kid="k1", now=NOW)
+    with pytest.raises(ValueError):
+        mint_mcp_access_token(
+            keys,
+            issuer=ISSUER,
+            subject="user-1",
+            binding_id="binding-1",
+            client_id="native-1",
+            scope="unknown.scope",
+            now=NOW,
+        )
+    token, _ = mint_mcp_access_token(
+        keys,
+        issuer=ISSUER,
+        subject="user-1",
+        binding_id="binding-1",
+        client_id="native-1",
+        scope="study.read",
+        now=NOW,
+    )
+    assert verify_mcp_access_token(keys, token, issuer=ISSUER, now=NOW).scopes == ("study.read",)
+    custom, _ = mint_mcp_access_token(
+        keys,
+        issuer=ISSUER,
+        subject="user-1",
+        binding_id="binding-1",
+        client_id="native-1",
+        scope="custom.scope",
+        allowed_scopes=("custom.scope",),
+        now=NOW,
+    )
+    with pytest.raises(McpTokenError) as info:
+        verify_mcp_access_token(keys, custom, issuer=ISSUER, now=NOW)
+    assert info.value.code == "invalid_scope"
     keys = McpSigningKeys.generate(kid="k1", now=NOW)
     with pytest.raises(ValueError):
         _token(keys, ttl=301)
@@ -342,6 +414,38 @@ def test_refresh_rotation_reuse_lost_response_and_live_revoke() -> None:
             revocation_store=stores.revocations,
         )
     assert revoked_info.value.code == "revoked"
+
+
+def test_access_token_epoch_claim_rejected_after_restore_and_key_removal() -> None:
+    stores = _stores()
+    keys = McpSigningKeys.generate(kid="k1", now=NOW)
+    service = _service(stores, keys)
+    pair = _pair(service)
+    assert (
+        service.verify_access_token(pair.access_token, now=NOW, replay=False).binding_id
+        == "binding-1"
+    )
+
+    new_epoch = stores.epochs.bump_epoch("restore", now=NOW)
+    stores.revocations.revoke_all("restore", before_epoch=new_epoch)
+    with pytest.raises(McpTokenError) as info:
+        service.verify_access_token(pair.access_token, now=NOW, replay=False)
+    assert info.value.code == "revoked"
+
+    # Key removal bumps the epoch and invalidates in-flight access JWTs too.
+    pair2 = _pair(service)
+    replacement = jwk.generate_key("EC", "P-256")
+    keys.rotate(replacement, "k2", now=NOW)
+    assert (
+        service.verify_access_token(pair2.access_token, now=NOW, replay=False).binding_id
+        == "binding-1"
+    )
+    assert (
+        keys.remove("k1", epoch_store=stores.epochs, revocation_store=stores.revocations, now=NOW)
+        is True
+    )
+    with pytest.raises(McpTokenError):
+        service.verify_access_token(pair2.access_token, now=NOW, replay=False)
 
 
 def test_refresh_concurrent_rotation_and_epoch_mid_flight() -> None:

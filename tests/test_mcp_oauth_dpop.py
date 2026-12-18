@@ -14,6 +14,7 @@ from joserfc import jwk, jws
 
 from nx_auth.mcp_oauth import (
     DEVICE_AUTHORIZATION_PATH,
+    DPOP_ALGORITHMS,
     STUDY_SCOPES,
     TOKEN_PATH,
     DPoPError,
@@ -137,6 +138,9 @@ def test_dpop_proof_vectors_normalization_and_errors() -> None:
             now=NOW,
             allowed_algorithms=("ES256",),
         )
+    with pytest.raises(DPoPError):
+        verify_dpop_proof(bad_alg, method="POST", url=TOKEN_URL, now=NOW)
+    assert DPOP_ALGORITHMS == ("ES256",)
     hs_header = {
         "alg": "HS256",
         "typ": "dpop+jwt",
@@ -282,6 +286,7 @@ def test_dpop_flag_enabled_token_endpoint_and_resource_binding() -> None:
     service, stores, keys = _service(dpop_required=True)
     metadata = service.authorization_server_metadata(remote_enabled=True)
     assert metadata["dpop_signing_alg_values_supported"] == ["ES256"]
+    assert metadata["dpop_signing_alg_values_supported"] == list(DPOP_ALGORITHMS)
     assert www_authenticate_header(ISSUER, scope="study.read", dpop_required=True).startswith(
         'DPoP algs="ES256"'
     )
@@ -365,6 +370,56 @@ def test_dpop_flag_enabled_token_endpoint_and_resource_binding() -> None:
         # Replaying the same token endpoint proof is rejected.
         replay_issue = client.post(TOKEN_PATH, data=form, headers={"DPoP": proof})
         assert replay_issue.status_code == 401
+
+        # Resource proof replay is rejected even with access-token replay off.
+        replay_proof = create_dpop_proof(
+            client_key,
+            method="POST",
+            url=RESOURCE_URL,
+            access_token=token_body["access_token"],
+            now=NOW,
+            jti="resource-replay-1",
+        )
+        assert (
+            service.verify_access_token(
+                token_body["access_token"],
+                now=NOW,
+                replay=False,
+                dpop_proof=replay_proof,
+                method="POST",
+                url=RESOURCE_URL,
+            ).binding_id
+            == "binding-1"
+        )
+        with pytest.raises(DPoPError):
+            service.verify_access_token(
+                token_body["access_token"],
+                now=NOW,
+                replay=False,
+                dpop_proof=replay_proof,
+                method="POST",
+                url=RESOURCE_URL,
+            )
+
+        # A refresh family bound to the client DPoP key rejects another key.
+        wrong_refresh_proof = create_dpop_proof(
+            wrong_key,
+            method="POST",
+            url=TOKEN_URL,
+            now=NOW,
+            jti="refresh-wrong-1",
+        )
+        wrong_refresh = client.post(
+            TOKEN_PATH,
+            data={
+                "grant_type": "refresh_token",
+                "client_id": "native-1",
+                "refresh_token": token_body["refresh_token"],
+            },
+            headers={"DPoP": wrong_refresh_proof},
+        )
+        assert wrong_refresh.status_code == 400
+        assert wrong_refresh.json()["error"] == "invalid_grant"
 
         refresh_proof = create_dpop_proof(
             client_key, method="POST", url=TOKEN_URL, now=NOW, jti="refresh-proof-1"

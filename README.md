@@ -113,17 +113,21 @@ session.
 ### Native-device / MCP OAuth server (ADR-0088, opt-in)
 
 `nx_auth.mcp_oauth` is a separate authorization server for MCP clients,
-not the provider-delegation client above. `build_oauth_router(service)`
-exposes RFC 8414/9728 metadata (including path-inserted
-`/.well-known/oauth-protected-resource/api/v1/mcp-server`), exact
-`127.0.0.1`/`[::1]` loopback PKCE S256 authorization code + RFC 8628 device
-grant, session+CSRF+step-up `TOOL_CONNECTOR` consent at
-`/api/v1/oauth/consent`, opaque rotating refresh families, `mcp_access`
-ES256 JWTs with a separate `McpSigningKeys`/public-only JWKS, and atomic
-replay/epoch/revocation/restore protocols. `mount_mcp_oauth()` mounts
-nothing unless remote is explicitly enabled (`MCP_REMOTE_ENABLED=false` by
-default); allowlisted clients with optional guarded CIMD hooks, DCR off;
-DPoP is a default-off decision layer (no `pydpop`). See
+not the provider-delegation client above. `mount_mcp_oauth(app,
+service=service)` is the only supported mount path: it mounts nothing
+unless remote is explicitly enabled (`MCP_REMOTE_ENABLED=false` by default)
+and the epoch/revocation/replay stores are ready. `build_oauth_router` is
+fail-closed too (it requires `remote_enabled=True` and checks
+`service.check_ready()`); `mcp_oauth_route_rules()` defaults to remote
+disabled. The mounted surface serves RFC 8414/9728 metadata (including
+path-inserted `/.well-known/oauth-protected-resource/api/v1/mcp-server`),
+exact `127.0.0.1`/`[::1]` loopback PKCE S256 authorization code + RFC 8628
+device grant, session+CSRF+step-up `TOOL_CONNECTOR` consent at
+`/api/v1/oauth/consent`, opaque rotating refresh families,
+`mcp_access` ES256 JWTs with a separate `McpSigningKeys`/public-only JWKS,
+and atomic replay/epoch/revocation/restore protocols. Allowlisted clients
+with optional guarded CIMD hooks, DCR off; DPoP is a default-off
+ES256-only decision layer (no `pydpop`). See
 [docs/oauth-server.md](docs/oauth-server.md).
 
 ### Instance modes (the no-bypass rule)

@@ -21,7 +21,9 @@ from nx_auth.mcp_oauth import (
     McpSigningKeys,
     OAuthClientRecord,
     OAuthService,
+    StoreUnavailable,
     authorization_server_metadata,
+    build_oauth_router,
     mcp_oauth_route_rules,
     metadata_cache_headers,
     mount_mcp_oauth,
@@ -98,6 +100,25 @@ def test_remote_disabled_by_default_and_only_true_values_enable(
     assert mount_mcp_oauth(app_enabled, service=service) is True
 
 
+def test_direct_router_factory_is_fail_closed_and_checks_ready(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service, stores = _service(monkeypatch)
+    with pytest.raises(TypeError):
+        build_oauth_router(service)  # type: ignore[call-arg]
+    with pytest.raises(McpOAuthError) as info:
+        build_oauth_router(service, remote_enabled=False)
+    assert info.value.code == "remote_disabled"
+    assert info.value.status == 404
+    stores.epochs.available = False
+    with pytest.raises(StoreUnavailable):
+        build_oauth_router(service, remote_enabled=True)
+    stores.epochs.available = True
+    stores.revocations.available = False
+    with pytest.raises(StoreUnavailable):
+        build_oauth_router(service, remote_enabled=True)
+
+
 def test_metadata_builders_require_remote_enabled() -> None:
     with pytest.raises(McpOAuthError) as server_error:
         authorization_server_metadata(ISSUER, scopes_supported=STUDY_SCOPES)
@@ -161,6 +182,16 @@ def test_protected_resource_metadata_and_challenge() -> None:
     assert 'error="invalid_token"' in challenge
     dpop_challenge = www_authenticate_header(ISSUER, scope="study.read", dpop_required=True)
     assert dpop_challenge.startswith('DPoP algs="ES256"')
+    sanitized = www_authenticate_header(
+        ISSUER,
+        scope="study.read\r\nX-Injected: 1",
+        error="invalid_token",
+        error_description='bad"\\\r\nInjected\t\x01: yes',
+    )
+    for forbidden in ("\r", "\n", "\t", "\x01", "\\"):
+        assert forbidden not in sanitized
+    assert "X-Injected" in sanitized
+    assert 'error_description="' in sanitized
 
 
 def test_metadata_http_uses_configured_base_never_host(
@@ -201,6 +232,7 @@ def test_route_rules_classify_oauth_public_and_consent_session() -> None:
     assert by_path["/api/v1/oauth/jwks.json"]["route_class"] == "public"
     assert by_path[PROTECTED_RESOURCE_MCP_PATH]["route_class"] == "public"
     assert by_path["/api/v1/oauth/consent"]["route_class"] == "session"
+    assert mcp_oauth_route_rules() == ()
     assert mcp_oauth_route_rules(remote_enabled=False) == ()
     assert AllowlistedClientRegistry().dynamic_registration_enabled is False
     with pytest.raises(McpOAuthError):

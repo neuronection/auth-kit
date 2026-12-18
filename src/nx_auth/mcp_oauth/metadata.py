@@ -117,6 +117,22 @@ def resource_metadata_url(public_base_url: str) -> str:
     return f"{issuer}{PROTECTED_RESOURCE_MCP_PATH}"
 
 
+def _header_safe(value: str, *, quotes_to_single: bool = True) -> str:
+    """Strip CR/LF/control chars and quote/backslash escapes from header text."""
+    out: list[str] = []
+    for character in value:
+        code = ord(character)
+        if code < 0x20 or code == 0x7F:
+            out.append(" ")
+        elif character == '"':
+            out.append("'" if quotes_to_single else "")
+        elif character == "\\":
+            continue
+        else:
+            out.append(character)
+    return "".join(out)
+
+
 def www_authenticate_header(
     public_base_url: str,
     *,
@@ -135,13 +151,13 @@ def www_authenticate_header(
     if scope:
         scope_text = scope if isinstance(scope, str) else " ".join(scope)
         if scope_text:
-            safe_scope = scope_text.replace('"', "").replace("\\", "")
+            safe_scope = _header_safe(scope_text, quotes_to_single=False)
             params.append(f'scope="{safe_scope}"')
     if error:
-        safe_error = quote(error, safe="")
+        safe_error = quote(_header_safe(error, quotes_to_single=False), safe="")
         params.append(f'error="{safe_error}"')
     if error_description:
-        safe_description = error_description.replace('"', "'").replace("\n", " ")
+        safe_description = _header_safe(error_description)
         params.append(f'error_description="{safe_description}"')
     return f"{scheme} " + ", ".join(params)
 

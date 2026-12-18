@@ -33,7 +33,7 @@ except ImportError as exc:  # pragma: no cover
 from nx_auth.mcp_oauth.errors import DPoPError
 from nx_auth.mcp_oauth.store import ReplayStore
 
-DPOP_ALGORITHMS: tuple[str, ...] = ("ES256", "ES384", "ES512", "PS256", "RS256")
+DPOP_ALGORITHMS: tuple[str, ...] = ("ES256",)
 MAX_PROOF_AGE_SECONDS = 300
 _ALLOWED_KTY = frozenset({"EC", "RSA", "OKP"})
 _PRIVATE_FIELDS = frozenset({"d", "p", "q", "dp", "dq", "qi", "oth", "k"})

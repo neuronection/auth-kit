@@ -15,6 +15,8 @@ from nx_auth.mcp_oauth import (
     AUTHORIZE_PATH,
     CONSENT_PATH,
     DEVICE_AUTHORIZATION_PATH,
+    DEVICE_CODE_GRANT_TYPE,
+    MAX_BODY_BYTES,
     STUDY_SCOPES,
     TOKEN_PATH,
     InMemoryOAuthStores,
@@ -27,6 +29,7 @@ from nx_auth.mcp_oauth import (
     mcp_oauth_route_rules,
     mount_mcp_oauth,
     new_pkce_verifier,
+    new_refresh_family,
     pkce_s256_challenge,
     user_code_hash,
     validate_loopback_redirect_uri,
@@ -58,6 +61,8 @@ def _service(
     stores: InMemoryOAuthStores | None = None,
     keys: McpSigningKeys | None = None,
     consent_rate_per_minute: int = 10,
+    public_rate_per_minute: int = 300,
+    rate_limit_hook: Any = None,
 ) -> tuple[OAuthService, InMemoryOAuthStores, McpSigningKeys]:
     stores = stores or InMemoryOAuthStores()
     if not stores.epochs.is_initialized():
@@ -85,8 +90,31 @@ def _service(
         allowed_scopes=STUDY_SCOPES,
         clock=lambda: NOW,
         consent_rate_per_minute=consent_rate_per_minute,
+        public_rate_per_minute=public_rate_per_minute,
+        rate_limit_hook=rate_limit_hook,
     )
     return service, stores, keys
+
+
+def _issue_pair(service: OAuthService, *, client_id: str = "native-1", now: datetime = NOW) -> Any:
+    verifier = new_pkce_verifier()
+    request = service.validate_authorization_request(
+        _auth_params(
+            verifier,
+            client_id=client_id,
+            code_challenge=pkce_s256_challenge(verifier),
+        )
+    )
+    issued = service.issue_authorization_code(
+        request, user_id="user-1", binding_id="binding-1", now=now
+    )
+    return service.exchange_authorization_code(
+        code=issued.code,
+        client_id=client_id,
+        redirect_uri=REDIRECT,
+        code_verifier=verifier,
+        now=now,
+    )
 
 
 def _auth_params(verifier: str, **overrides: str) -> dict[str, str]:
@@ -491,3 +519,237 @@ def test_consent_http_requires_session_csrf_and_step_up() -> None:
         assert approved.status_code == 200, approved.text
         assert approved.json()["status"] == "approved"
         assert approved.headers["cache-control"] == "no-store"
+
+
+def test_client_grant_types_are_enforced() -> None:
+    service, stores, _ = _service()
+    stores.clients.register(
+        OAuthClientRecord(
+            client_id="auth-only",
+            name="Auth only",
+            redirect_uris=(REDIRECT,),
+            scopes=STUDY_SCOPES,
+            grant_types=("authorization_code",),
+        )
+    )
+    stores.clients.register(
+        OAuthClientRecord(
+            client_id="device-only",
+            name="Device only",
+            redirect_uris=(REDIRECT,),
+            scopes=STUDY_SCOPES,
+            grant_types=(DEVICE_CODE_GRANT_TYPE,),
+        )
+    )
+    verifier = new_pkce_verifier()
+    with pytest.raises(OAuthProtocolError) as info:
+        service.validate_authorization_request(
+            {
+                "response_type": "code",
+                "client_id": "device-only",
+                "redirect_uri": REDIRECT,
+                "state": "state-1",
+                "scope": "study.read",
+                "code_challenge": pkce_s256_challenge(verifier),
+                "code_challenge_method": "S256",
+            }
+        )
+    assert info.value.code == "unauthorized_client"
+    with pytest.raises(OAuthProtocolError) as info:
+        service.start_device_authorization(client_id="auth-only", scope="study.read")
+    assert info.value.code == "unauthorized_client"
+
+    auth_pair = _issue_pair(service, client_id="auth-only")
+    with pytest.raises(OAuthProtocolError) as info:
+        service.refresh(refresh_token=auth_pair.refresh_token, client_id="auth-only", now=NOW)
+    assert info.value.code == "unauthorized_client"
+
+    device = service.start_device_authorization(
+        client_id="device-only", scope="study.read", now=NOW
+    )
+    service.decide_device_consent(
+        device.user_code, user_id="user-1", approve=True, binding_id="binding-1", now=NOW
+    )
+    device_pair = service.poll_device_token(
+        device_code=device.device_code, client_id="device-only", now=NOW
+    )
+    with pytest.raises(OAuthProtocolError) as info:
+        service.refresh(refresh_token=device_pair.refresh_token, client_id="device-only", now=NOW)
+    assert info.value.code == "unauthorized_client"
+
+
+def test_empty_client_scopes_grant_no_scopes() -> None:
+    service, _, _ = _service()
+
+    class _EmptyClientStore:
+        def get_client(self, client_id: str) -> OAuthClientRecord:
+            del client_id
+            return OAuthClientRecord(
+                client_id="empty-scopes",
+                name="Empty",
+                redirect_uris=(REDIRECT,),
+                scopes=(),
+            )
+
+    service.clients = _EmptyClientStore()
+    verifier = new_pkce_verifier()
+    with pytest.raises(OAuthProtocolError) as info:
+        service.validate_authorization_request(
+            _auth_params(
+                verifier,
+                client_id="empty-scopes",
+                scope="study.read",
+                code_challenge=pkce_s256_challenge(verifier),
+            )
+        )
+    assert info.value.code == "invalid_scope"
+
+
+def test_refresh_rejects_revoked_binding_and_context_mismatch() -> None:
+    service, stores, _ = _service()
+    pair = _issue_pair(service)
+    stores.revocations.revoke("binding", "binding-1")
+    with pytest.raises(OAuthProtocolError) as info:
+        service.refresh(refresh_token=pair.refresh_token, client_id="native-1", now=NOW)
+    assert info.value.code == "invalid_grant"
+    family = stores.refresh_families.get(pair.family_id)
+    assert family is not None and family.revoked_at is not None
+
+    for index, (wrong_issuer, wrong_resource) in enumerate(
+        (
+            ("https://wrong.example", canonical_resource(ISSUER)),
+            (ISSUER, f"{ISSUER}/api/v1/other"),
+        )
+    ):
+        token = f"refresh-secret-{index}"
+        family = new_refresh_family(
+            user_id="user-1",
+            client_id="native-1",
+            binding_id="binding-2",
+            scope=("study.read",),
+            resource=wrong_resource,
+            issuer=wrong_issuer,
+            token=token,
+            epoch=stores.epochs.current_epoch(),
+            now=NOW,
+        )
+        stores.refresh_families.create(family)
+        with pytest.raises(OAuthProtocolError) as info:
+            service.refresh(refresh_token=token, client_id="native-1", now=NOW)
+        assert info.value.code == "invalid_grant"
+        refreshed = stores.refresh_families.get(family.family_id)
+        assert refreshed is not None and refreshed.revoked_at is not None
+
+
+def test_consent_get_previews_device_client_and_scope_without_code_leak() -> None:
+    service, stores, _ = _service()
+    stores.clients.register(
+        OAuthClientRecord(
+            client_id="device-html",
+            name="<Native & Co>",
+            redirect_uris=(REDIRECT,),
+            scopes=STUDY_SCOPES,
+        )
+    )
+    device = service.start_device_authorization(
+        client_id="device-html", scope="study.read", now=NOW
+    )
+    app = _oauth_app(service)
+    with TestClient(app) as client:
+        registered = client.post(
+            "/api/v1/auth/register",
+            json={"email": "preview@example.com", "password": "correct-horse-battery"},
+        )
+        assert registered.status_code == 201
+        preview_response = client.get(
+            CONSENT_PATH,
+            params={"user_code": device.user_code},
+            headers={"Accept": "application/json"},
+        )
+        assert preview_response.status_code == 200, preview_response.text
+        assert preview_response.headers["cache-control"] == "no-store"
+        preview = preview_response.json()["preview"]
+        assert preview["kind"] == "device"
+        assert preview["client_id"] == "device-html"
+        assert preview["client_name"] == "<Native & Co>"
+        assert preview["scope"] == ["study.read"]
+        assert device.user_code not in preview_response.text
+        assert device.device_code not in preview_response.text
+        html_response = client.get(
+            CONSENT_PATH,
+            params={"user_code": device.user_code},
+            headers={"Accept": "text/html"},
+        )
+        assert html_response.status_code == 200
+        assert "&lt;Native &amp; Co&gt;" in html_response.text
+        assert "<Native & Co>" not in html_response.text
+        assert "study.read" in html_response.text
+        assert device.user_code not in html_response.text
+        assert device.device_code not in html_response.text
+        invalid = client.get(
+            CONSENT_PATH,
+            params={"user_code": "AAAA-BBBB-CCCC"},
+            headers={"Accept": "application/json"},
+        )
+        assert invalid.status_code == 400
+        assert invalid.headers["cache-control"] == "no-store"
+
+
+def test_chunked_body_cap_and_public_rate_limit_before_parse() -> None:
+    service, _, _ = _service()
+    app = _oauth_app(service)
+    with TestClient(app) as client:
+
+        def oversized() -> Any:
+            yield b"grant_type="
+            for _ in range(40):
+                yield b"a" * 1024
+
+        response = client.post(
+            TOKEN_PATH,
+            content=oversized(),
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        )
+        assert response.status_code == 413
+        assert response.headers["cache-control"] == "no-store"
+        declared = client.post(
+            TOKEN_PATH,
+            content=b"a" * (MAX_BODY_BYTES + 1),
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        )
+        assert declared.status_code == 413
+
+    limited_service, _, _ = _service(public_rate_per_minute=1)
+    limited_app = _oauth_app(limited_service)
+    with TestClient(limited_app) as client:
+        first = client.post(
+            DEVICE_AUTHORIZATION_PATH,
+            data={"client_id": "native-1", "scope": "study.read"},
+        )
+        assert first.status_code == 200
+        second = client.post(
+            DEVICE_AUTHORIZATION_PATH,
+            data={"client_id": "native-1", "scope": "study.read"},
+        )
+        assert second.status_code == 429
+        assert second.headers["cache-control"] == "no-store"
+        assert "retry-after" in second.headers
+
+
+def test_huge_invalid_client_id_and_rate_limit_hook() -> None:
+    calls: list[tuple[str, str]] = []
+
+    def hook(bucket: str, key: str) -> tuple[bool, int]:
+        calls.append((bucket, key))
+        return False, 7
+
+    service, _, _ = _service(rate_limit_hook=hook)
+    with pytest.raises(OAuthProtocolError) as info:
+        service.start_device_authorization(client_id="a" * 513, scope="study.read")
+    assert info.value.code == "invalid_client"
+    assert calls == []
+    with pytest.raises(OAuthProtocolError) as info:
+        service.rate_limit_public("token", "127.0.0.1")
+    assert info.value.code == "too_many_requests"
+    assert info.value.status == 429
+    assert calls and calls[0][0] == "public"

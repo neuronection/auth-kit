@@ -92,6 +92,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   marker cookies are cleared on the next response and stale markers keep
   the strict web CSP.
 
+### Security follow-up (T2.3 review)
+
+- `build_oauth_router` now requires explicit `remote_enabled=True` and
+  probes epoch/revocation/replay readiness; `mcp_oauth_route_rules()`
+  defaults to remote disabled. Public token/device/revoke bodies are
+  capped before/while streaming, with per-IP pre-parse rate limiting,
+  client-id shape checks before keying, and a `rate_limit_hook` seam.
+- Refresh rejects revoked bindings and issuer/resource mismatches, enforces
+  stored client `grant_types`, binds DPoP refresh families to the issuing
+  `jkt`, and access JWTs carry an `epoch` claim validated against the epoch
+  store/revocation epochs (restore/key-removal rejects in-flight tokens).
+- `McpSigningKeys.from_env` requires a fixed
+  `<P>_MCP_SIGNING_KEY_PREVIOUS_UNTIL` (≤30 days) so previous-key overlap
+  cannot renew on restart; constructor/rotation validate private EC P-256
+  before mutating state.
+- DPoP allowlist narrowed to ES256 (matching metadata); resource
+  verification tracks DPoP proof replay even with access-token replay off;
+  future `iat` skew bounded to 60 s; `WWW-Authenticate` strips CR/LF/control
+  chars and backslashes; consent GET previews device client/scopes; empty
+  client scopes no longer grant all; CIMD records must match the requested
+  `client_id`; clean-boot epoch checks probe revocation/replay stores.
+
 ### Security follow-up (T2.1 review)
 
 - Root `/` SPA mount requires a `/api` session catch-all at boot and

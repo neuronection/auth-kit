@@ -11,12 +11,13 @@ from typing import Any
 from nx_auth.config import normalize_origin
 from nx_auth.mcp_oauth.errors import McpTokenError, StoreUnavailable
 from nx_auth.mcp_oauth.keys import McpSigningKeys
-from nx_auth.mcp_oauth.store import ReplayStore, RevocationStore, hash_secret
+from nx_auth.mcp_oauth.store import EpochStore, ReplayStore, RevocationStore, hash_secret
 
 MCP_ACCESS_TOKEN_KIND = "mcp_access"
 CANONICAL_MCP_PATH = "/api/v1/mcp-server"
 MAX_ACCESS_TTL_SECONDS = 300
 DEFAULT_ACCESS_TTL_SECONDS = 300
+FUTURE_IAT_SKEW_SECONDS = 60
 
 STUDY_SCOPES: tuple[str, ...] = ("study.read", "study.stage", "study.propose")
 CAREER_SCOPES: tuple[str, ...] = ("career.read", "career.propose")
@@ -96,11 +97,12 @@ def mint_mcp_access_token(
     binding_id: str,
     client_id: str,
     scope: str | Iterable[str],
-    allowed_scopes: Sequence[str] | None = None,
+    allowed_scopes: Sequence[str] = KNOWN_CLOSED_SCOPES,
     resource: str | None = None,
     ttl_seconds: int = DEFAULT_ACCESS_TTL_SECONDS,
     jti: str | None = None,
     cnf_jkt: str | None = None,
+    epoch: int | None = None,
     now: datetime | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """Mint a short-lived ``mcp_access`` ES256 JWT (≤300 s)."""
@@ -138,6 +140,10 @@ def mint_mcp_access_token(
         if not isinstance(cnf_jkt, str) or not cnf_jkt.strip():
             raise ValueError("cnf_jkt must be a non-empty thumbprint")
         claims["cnf"] = {"jkt": cnf_jkt}
+    if epoch is not None:
+        if isinstance(epoch, bool) or not isinstance(epoch, int) or epoch < 1:
+            raise ValueError("epoch must be a positive integer")
+        claims["epoch"] = epoch
     token = keys.sign_jwt(claims, typ="JWT")
     return token, claims
 
@@ -148,11 +154,13 @@ def verify_mcp_access_token(
     *,
     issuer: str,
     resource: str | None = None,
-    allowed_scopes: Sequence[str] | None = None,
+    allowed_scopes: Sequence[str] = KNOWN_CLOSED_SCOPES,
     now: datetime | None = None,
     leeway_seconds: int = 0,
     replay_store: ReplayStore | None = None,
+    dpop_replay_store: ReplayStore | None = None,
     revocation_store: RevocationStore | None = None,
+    epoch_store: EpochStore | None = None,
     expected_binding_id: str | None = None,
     dpop_required: bool = False,
     dpop_proof: str | None = None,
@@ -201,8 +209,31 @@ def verify_mcp_access_token(
     now_ts = moment.timestamp()
     if now_ts >= exp + leeway_seconds:
         raise McpTokenError("expired", "access token expired")
-    if now_ts < iat - MAX_ACCESS_TTL_SECONDS:
-        raise McpTokenError("invalid_token", "iat is in the future")
+    if now_ts < iat - FUTURE_IAT_SKEW_SECONDS:
+        raise McpTokenError("invalid_token", "iat is too far in the future")
+    if exp > now_ts + MAX_ACCESS_TTL_SECONDS + FUTURE_IAT_SKEW_SECONDS + max(0, leeway_seconds):
+        raise McpTokenError("invalid_token", "access token expiry exceeds skew bound")
+    epoch_claim_raw = claims.get("epoch")
+    epoch_claim: int | None = None
+    if epoch_claim_raw is not None:
+        if (
+            isinstance(epoch_claim_raw, bool)
+            or not isinstance(epoch_claim_raw, int)
+            or epoch_claim_raw < 1
+        ):
+            raise McpTokenError("invalid_token", "epoch claim must be a positive integer")
+        epoch_claim = epoch_claim_raw
+    elif epoch_store is not None:
+        raise McpTokenError("invalid_token", "epoch claim is required")
+    if epoch_store is not None:
+        try:
+            current_epoch = int(epoch_store.current_epoch())
+        except StoreUnavailable:
+            raise
+        except Exception as error:
+            raise StoreUnavailable(f"epoch store unavailable: {error}") from error
+        if epoch_claim != current_epoch:
+            raise McpTokenError("revoked", "access token epoch revoked")
     scope_value = claims.get("scope")
     if not isinstance(scope_value, str):
         raise McpTokenError("invalid_token", "scope claim is required")
@@ -228,6 +259,7 @@ def verify_mcp_access_token(
             raise McpTokenError("invalid_token", "DPoP verification needs htm/htu context")
         from nx_auth.mcp_oauth.dpop import verify_dpop_proof
 
+        proof_replay_store = dpop_replay_store if dpop_replay_store is not None else replay_store
         result = verify_dpop_proof(
             dpop_proof,
             method=method,
@@ -235,6 +267,7 @@ def verify_mcp_access_token(
             access_token=token,
             expected_nonce=expected_dpop_nonce,
             now=moment,
+            replay_store=proof_replay_store,
         )
         if cnf_jkt is not None and result.jkt != cnf_jkt:
             raise McpTokenError("invalid_dpop", "DPoP key does not match cnf.jkt")
@@ -242,10 +275,12 @@ def verify_mcp_access_token(
             raise McpTokenError("invalid_dpop", "DPoP proof supplied for unbound Bearer token")
     if revocation_store is not None:
         try:
-            if revocation_store.is_revoked("access_jti", str(jti)):
+            if revocation_store.is_revoked("access_jti", str(jti), epoch=epoch_claim):
                 raise McpTokenError("revoked", "access token revoked")
-            if revocation_store.is_revoked("binding", str(binding_id)):
+            if revocation_store.is_revoked("binding", str(binding_id), epoch=epoch_claim):
                 raise McpTokenError("revoked", "binding revoked")
+            if epoch_claim is not None and revocation_store.is_epoch_revoked(epoch_claim):
+                raise McpTokenError("revoked", "access token epoch revoked")
         except StoreUnavailable:
             raise
         except McpTokenError:

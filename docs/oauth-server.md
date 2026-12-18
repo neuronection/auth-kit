@@ -16,8 +16,12 @@ The family's native-device/MCP authorization server module (ADR-0088 / plan
 
 ## Surface and route classes
 
-`mcp_oauth_route_rules(remote_enabled=True)` declares the module's routes for
-`AuthConfig.route_rules`:
+`mount_mcp_oauth(app, service=service)` is the only supported mount path; it
+is default-off (`MCP_REMOTE_ENABLED=false`). `build_oauth_router` requires
+`remote_enabled=True` and calls `service.check_ready()` (epoch, revocation
+and replay store probe) before exposing any route; `mcp_oauth_route_rules()`
+defaults to remote disabled. Pass `mcp_oauth_route_rules(remote_enabled=True)`
+for the module's routes when remote is explicitly enabled:
 
 - `public` (endpoint-specific proof only; cookies are never authority;
   token/authorize/device/revoke responses `Cache-Control: no-store`; no
@@ -80,12 +84,18 @@ enabled) challenge with `resource_metadata` and `scope`.
 
 - **Access token:** closed `mcp_access` ES256 JWT (≤300 s) with `iss` =
   configured public base, `aud` = `<issuer>/api/v1/mcp-server`, `sub`,
-  `binding_id`, `client_id`, closed `scope`, `iat`/`exp`/`jti`, and optional
-  `cnf.jkt` only for DPoP-bound tokens. Verification rejects issuer,
-  audience, kind, algorithm (`none`/HS* refused), unknown `kid`, TTL over
-  300 s, expired, wildcard/unknown scopes, wrong `binding_id`, replay
-  (`ReplayStore` unique `(binding_id, jti)`), revocation, and DPoP
-  downgrade/upgrade mismatches.
+  `binding_id`, `client_id`, closed `scope`, `iat`/`exp`/`jti`, `epoch`
+  and optional `cnf.jkt` only for DPoP-bound tokens. Verification rejects
+  issuer, audience, kind, algorithm (`none`/HS* refused), unknown `kid`,
+  future `iat` beyond 60 s skew, TTL over 300 s, expired, wildcard/unknown
+  scopes, wrong `binding_id`, stale/revoked epoch (restore or key removal),
+  replay (`ReplayStore` unique `(binding_id, jti)` and separate DPoP proof
+  replay), revocation, and DPoP downgrade/upgrade mismatches.
+- **Client grants/scopes:** stored `grant_types` are enforced per flow
+  (`unauthorized_client`); clients must declare explicit non-empty closed
+  scopes (no implicit all-scope grant); CIMD resolution must return the
+  requested `client_id`; DPoP-bound refresh families require the same
+  `jkt` on refresh.
 - **Refresh families:** opaque 256-bit secrets (SHA-256 at rest, never a
   JWT/`token_kind`), rolling ≤ absolute ≤30 days. Rotation is an atomic CAS
   (`rotate_if_current`); response loss or concurrent reuse of a rotated
@@ -100,8 +110,11 @@ enabled) challenge with `resource_metadata` and `scope`.
 `DATA_KEY`):
 
 - env: `<P>_MCP_SIGNING_KEY`, `<P>_MCP_SIGNING_KEY_PREVIOUS`,
-  `<P>_MCP_SIGNING_KID` (raw JWK JSON or PEM); or 0600
-  `config_dir/mcp_signing_keys.json`.
+  `<P>_MCP_SIGNING_KID` (raw JWK JSON or PEM), plus
+  `<P>_MCP_SIGNING_KEY_PREVIOUS_UNTIL` (fixed ISO timestamp required with
+  `_PREVIOUS`, at most 30 days ahead); or 0600
+  `config_dir/mcp_signing_keys.json` with persisted `overlap_until`.
+  Environment previous keys do not silently renew their overlap on boot.
 - desktop/local may generate the 0600 file; **server mode requires**
   configured env/file and fails boot if absent, malformed, weak (non-EC or
   curve other than P-256), duplicate kid/material, or if private material
@@ -117,10 +130,11 @@ enabled) challenge with `resource_metadata` and `scope`.
 ## DPoP decision layer (default off)
 
 No `pydpop`; `nx_auth.mcp_oauth.dpop` is a reviewed RFC 9449 decision layer
-over joserfc JWS/JWK + cryptography: algorithm allowlist, `typ=dpop+jwt`,
-public-only embedded `jwk`, `htm`, normalized `htu`, `iat` freshness, `jti`
-replay via `ReplayStore`, `ath` for access tokens and an optional server
-nonce (`use_dpop_nonce`). It is off by default:
+over joserfc JWS/JWK + cryptography: ES256-only allowlist (matching the
+metadata), `typ=dpop+jwt`, public-only embedded `jwk`, `htm`, normalized
+`htu`, `iat` freshness, `jti` replay via `ReplayStore` (also at resource
+verification), `ath` for access tokens and an optional server nonce
+(`use_dpop_nonce`). It is off by default:
 `dpop_required=False`, metadata does not advertise DPoP, and token issuance
 returns `Bearer`. When enabled, the token endpoint requires `DPoP`, issues
 `token_type: "DPoP"` tokens bound via `cnf.jkt`, rejects DPoP-bound tokens
@@ -150,7 +164,8 @@ fresh install) before mounting/serving any MCP route or authorization-server
 route; `mount_mcp_oauth()` also checks that the epoch store is initialized.
 
 1. **Store unavailable** ⇒ raises `StoreUnavailable` — fail closed (503/deny),
-   do not serve MCP.
+   do not serve MCP. The clean path also probes the revocation store and
+   optional `replay_store` (`is_epoch_revoked` / `is_claimed`).
 2. **Uninitialized** ⇒ raises `EpochNotReady` unless
    `initialize_if_missing=True`; fresh installs call `initialize_epoch_store()`
    (epoch 1, restore marker set).
@@ -158,8 +173,14 @@ route; `mount_mcp_oauth()` also checks that the epoch store is initialized.
    calls `RevocationStore.revoke_all(reason, before_epoch=new_epoch)`, stores
    the new restore marker, and invokes the optional `also_revoke` hook
    (product purge of replay/receipts/payloads) **before** serving.
-   Artifacts from older epochs (refresh families, device codes, auth codes,
-   bindings checked by the product with their epoch) are rejected.
+   Artifacts from older epochs (access JWTs with an older `epoch` claim,
+   refresh families, device codes, auth codes, bindings checked by the
+   product with their epoch) are rejected.
+4. **Public endpoint hardening:** token/device/revoke bodies are capped
+   before/while streaming (`MAX_BODY_BYTES`), identifiers are shape-checked
+   before rate-limit keying, and per-IP public rate limiting runs before
+   body parsing. The in-process limiters accept a `rate_limit_hook(bucket,
+   key)` seam so multi-worker products can share a limiter backend.
 
 Backup/restore procedure: restore the database, boot with the restore marker
 from the current deployment (or bump `expected_epoch`); mismatch performs the
