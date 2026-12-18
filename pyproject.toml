@@ -44,6 +44,13 @@ dev = [
     # the real `keyring.backends.null` is rejected by the probe.
     "keyring>=25",
 ]
+# Plan 258 T2.2: native-device/MCP OAuth dependencies (T2.3 module).
+# Exact pins match the family lock; no DPoP library until the reviewed
+# decision layer lands (default off).
+native-oauth = [
+    "authlib==1.9.5",
+    "joserfc==1.8.0",
+]
 # plan 21 D2: the multi-process counter backend (uvicorn workers + Celery
 # sharing one Redis). Optional — the in-memory counter is the default and
 # the limiter degrades open when the backend is unreachable.

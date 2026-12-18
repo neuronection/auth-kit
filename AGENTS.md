@@ -96,8 +96,9 @@ tests/                  the contract test suite (contract §18 subset)
 ## Build & test
 
 ```bash
-uv venv .venv && uv pip install -e ".[dev]"   # bootstrap once
-./scripts/verify.sh                            # ruff + mypy strict + pytest
+uv venv .venv && uv pip install -e ".[dev,native-oauth]"   # bootstrap once
+./scripts/verify.sh                            # ruff + mypy strict + pytest (checks native-oauth extra)
+./scripts/preflight-native-oauth.sh            # optional: lock/offline install + extra-aware pip-audit
 ```
 
 ## Conventions
@@ -110,4 +111,5 @@ uv venv .venv && uv pip install -e ".[dev]"   # bootstrap once
   columns, never rename/retype/drop.
 - Semver via `scripts/version_manager.py`; `CHANGELOG.md` follows Keep
   a Changelog (both under `## [Unreleased]`).
-- License: Apache-2.0.
+- License: Apache-2.0; optional `native-oauth` extra pins Authlib
+  1.9.5 and joserfc 1.8.0 (both BSD-3-Clause).

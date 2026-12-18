@@ -25,6 +25,18 @@ security test kit.
 pip install neuronection-auth-kit        # or: uv add neuronection-auth-kit
 ```
 
+Optional native-device/MCP OAuth extra (pinned `authlib==1.9.5` and
+`joserfc==1.8.0`, both BSD-3-Clause; no DPoP library):
+
+```bash
+pip install "neuronection-auth-kit[native-oauth]"  # or: uv add "neuronection-auth-kit[native-oauth]"
+```
+
+The extra reserves the dependency surface for the native-device/MCP
+OAuth module; that module lands separately. Dev/CI install
+`.[dev,native-oauth]` so `scripts/verify.sh` and `pip-audit` cover the
+pinned dependencies.
+
 ## Quick start
 
 ```python

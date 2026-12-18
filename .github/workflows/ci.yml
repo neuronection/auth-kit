@@ -30,7 +30,7 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - name: Install
-        run: pip install -e ".[dev]"
+        run: pip install -e ".[dev,native-oauth]"
       - name: Ruff
         run: ruff check .
       - name: Mypy (strict)
@@ -90,8 +90,10 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install
-        run: pip install -e ".[dev]" pip-audit
-      - name: pip-audit (installed env incl. transitive deps)
+        # native-oauth is part of the audited surface: without the extra
+        # Authlib/joserfc are absent and pip-audit would be a false pass.
+        run: pip install -e ".[dev,native-oauth]" pip-audit
+      - name: pip-audit (installed env incl. native-oauth + transitive deps)
         run: pip-audit
 
   ci-required:

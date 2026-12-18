@@ -5,7 +5,14 @@ cd "$(dirname "$0")/.."
 
 PYTHON="${PYTHON:-.venv/bin/python}"
 if [ ! -x "$PYTHON" ]; then
-  echo "missing venv — bootstrap: uv venv .venv && uv pip install -e '.[dev]'" >&2
+  echo "missing venv — bootstrap: uv venv .venv && uv pip install -e '.[dev,native-oauth]'" >&2
+  exit 1
+fi
+
+# T2.2 preflight: the native-oauth extra (Authlib/joserfc) must be in the
+# venv; a plain .[dev] sync must not silently skip it.
+if ! "$PYTHON" -c "import authlib, joserfc" >/dev/null 2>&1; then
+  echo "venv missing native-oauth extra (authlib/joserfc) — install: uv pip install -e '.[dev,native-oauth]'" >&2
   exit 1
 fi
 
