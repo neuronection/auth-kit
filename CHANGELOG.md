@@ -9,6 +9,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Native-device / MCP OAuth server module (ADR-0088 / plan 258 T2.3).**
+  New opt-in `nx_auth.mcp_oauth` package requiring the `native-oauth`
+  extra (Authlib 1.9.5, joserfc 1.8.0; clear failure naming
+  `neuronection-auth-kit[native-oauth]` when missing). RFC 8414/9728
+  metadata from the configured public base URL only (never `Host`,
+  including path-inserted `/.well-known/oauth-protected-resource/api/v1/mcp-server`),
+  `WWW-Authenticate` challenge, exact `127.0.0.1`/`[::1]` loopback redirects
+  (never `localhost`), PKCE S256 one-shot ≤5 min auth codes with
+  `state`/`iss`, RFC 8628 device grant (high-entropy hashed codes,
+  TTL/poll/`slow_down`/rate limits), session+CSRF+step-up
+  `TOOL_CONNECTOR` consent at `/api/v1/oauth/consent`, allowlisted
+  clients + guarded CIMD hooks with DCR off, opaque rotating refresh
+  families (atomic CAS; reuse revokes family/epoch), closed `mcp_access`
+  ES256 access JWTs with a separate `McpSigningKeys`/public-only JWKS
+  (env or 0600 file, boot guards, ≤30-day previous overlap, unknown kid
+  401, `Cache-Control: public, max-age=300`), store protocols
+  (`OAuthClientGrantStore`, `AuthCodeStore`, `DeviceCodeStore`,
+  `RefreshFamilyStore`, `ReplayStore`, `EpochStore`, `RevocationStore`)
+  with test-only in-memory/SQLite reference stores, fail-closed outages,
+  `ensure_epoch_ready()` restore/epoch bump runbook, and a default-off
+  RFC 9449 DPoP decision layer over joserfc (no `pydpop`). All remote AS
+  routes stay unmounted unless `MCP_REMOTE_ENABLED=true` (default
+  `false`); OAuth routes are `public`, consent is `session`; mixed
+  credentials stay 403. New docs `docs/oauth-server.md`; tests
+  `test_mcp_oauth_{metadata,flows,tokens,keys,store,dpop}.py`.
 - **Closed API route classes (ADR-0088 / plan 258 T2.1).**
   `nx_auth.route_classes` loads and validates the vendored canonical
   `contracts/api-route-classes.json` (classes `session | machine |

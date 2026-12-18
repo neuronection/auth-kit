@@ -88,6 +88,11 @@ src/nx_auth/
 │                       single-flight refresh + rotation-crash safety,
 │                       sealed token custody over atrest — transport/state/
 │                       vault are injected seams (no I/O, no provider names)
+├── mcp_oauth/          native-device/MCP authorization server (ADR-0088):
+│                       metadata, PKCE/device grants, consent, refresh
+│                       families, separate MCP keys/JWKS, store protocols
+│                       + test-only reference stores, epoch/restore, DPoP
+│                       decision layer (default off; remote default off)
 └── testing.py          CONTRACT_CASES + forge/make_test_app/cookie+CSRF helpers
                         + OAuth custody/refresh fakes (FakeTokenTransport,
                         token_response, assert_no_token_leak)

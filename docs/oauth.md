@@ -1,5 +1,9 @@
 # Provider-delegation OAuth (`nx_auth.oauth`)
 
+> This module is the **client** side (binding an external provider). The
+> product's own native-device/MCP authorization server lives separately in
+> [`nx_auth.mcp_oauth`](oauth-server.md) and is remote default-off.
+
 One implementation of delegated-provider OAuth for every Python family
 host — study, health, career. Authorization
 code + **PKCE S256** only: bind a provider account the user delegated,
