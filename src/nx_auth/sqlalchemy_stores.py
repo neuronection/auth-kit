@@ -76,9 +76,11 @@ class AuthSessionRow(Base):
     absolute_expires_at: Mapped[datetime] = mapped_column(DateTime)
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     client_label: Mapped[str] = mapped_column(String(200), default="", server_default="")
-    # Device facts (§5/§12, personal data): captured at issuance, cleared
-    # on revoke; `last_seen_at` is written on verification at most once per
-    # interval. Nullable because pre-migration rows have no value.
+    # Device facts (§5/§12, personal data): captured at issuance, `ip`/
+    # `user_agent` cleared on revoke, and all three cleared lazily when an
+    # unrevoked family is observed expired; `last_seen_at` is written on
+    # verification at most once per interval. Nullable because pre-migration
+    # rows have no value.
     ip: Mapped[str | None] = mapped_column(String(45), nullable=True)
     user_agent: Mapped[str | None] = mapped_column(String(512), nullable=True)
     last_seen_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
@@ -535,12 +537,32 @@ class SqlSessionStore:
             return len(rows)
 
     def list_for_user(self, user_id: str) -> list[SessionRecord]:
+        now = datetime.now(UTC)
         with self._factory() as session:
             rows = session.scalars(
                 select(AuthSessionRow)
                 .where(AuthSessionRow.user_id == user_id)
                 .order_by(AuthSessionRow.created_at.desc(), AuthSessionRow.id.desc())
             ).all()
+            # Retention (§5): device facts live for the session's lifetime.
+            # A family that lapsed without an explicit revoke is cleared
+            # lazily here (never revived), while a revoked record keeps its
+            # time stamps and its `revoked_at` marker.
+            dirty = False
+            for row in rows:
+                if row.revoked_at is not None:
+                    continue
+                expires_at = ensure_aware(row.expires_at)
+                absolute_expires_at = ensure_aware(row.absolute_expires_at)
+                if (expires_at is not None and expires_at <= now) or (
+                    absolute_expires_at is not None and absolute_expires_at <= now
+                ):
+                    row.ip = None
+                    row.user_agent = None
+                    row.last_seen_at = None
+                    dirty = True
+            if dirty:
+                session.commit()
             return [_session_record(row) for row in rows]
 
 

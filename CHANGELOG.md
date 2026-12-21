@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- **Session list privacy and expired-fact clearing (86d review).**
+  `GET /api/v1/me/sessions` now responds with
+  `Cache-Control: private, no-store` and `Pragma: no-cache` so personal
+  device facts are not cached by shared intermediaries. `SqlSessionStore.list_for_user`
+  lazily clears and persists `ip`, `user_agent` and `last_seen_at` for
+  the caller's unrevoked families whose `expires_at` or
+  `absolute_expires_at` is at/past now (naive/aware UTC normalized),
+  instead of returning expired device facts indefinitely. Revoke
+  semantics are unchanged: `ip`/`user_agent` are cleared while revoked
+  records retain `last_seen_at` and `revoked_at`.
+
 ### Added
 
 - **Native-device / MCP OAuth server module (ADR-0088 / plan 258 T2.3).**

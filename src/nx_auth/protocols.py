@@ -58,8 +58,10 @@ class SessionRecord:
     revoked_at: datetime | None
     client_label: str
     # Device facts observed at issuance (personal data, §5/§12): `ip` and
-    # `user_agent` are cleared on revoke, `last_seen_at` is the throttled
-    # activity stamp. All nullable — unknown is NULL, never a default.
+    # `user_agent` are cleared on revoke, while an unrevoked family
+    # observed expired has all three (`ip`, `user_agent`, `last_seen_at`)
+    # cleared lazily; `last_seen_at` is the throttled activity stamp. All
+    # nullable — unknown is NULL, never a default.
     ip: str | None = None
     user_agent: str | None = None
     last_seen_at: datetime | None = None
@@ -193,7 +195,13 @@ class SessionStore(Protocol):
 
     def list_for_user(self, user_id: str) -> list[SessionRecord]:
         """Every family row of one user (revoked included), newest
-        first — the device list (§12 `GET /api/v1/me/sessions`)."""
+        first — the device list (§12 `GET /api/v1/me/sessions`).
+
+        Implementations clear device facts (`ip`, `user_agent`,
+        `last_seen_at`) lazily for the caller's unrevoked families that
+        are expired (`expires_at` or `absolute_expires_at` at/past now)
+        and persist that clearing; revoked families keep their time
+        stamps (with `ip`/`user_agent` already cleared by revoke)."""
         ...
 
 

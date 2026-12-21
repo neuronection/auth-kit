@@ -179,7 +179,10 @@ never exposes hashes/counters/stamps. `SessionRecord(id, user_id,
 refresh_jti_hash, expires_at, absolute_expires_at, revoked_at,
 client_label, ip, user_agent, last_seen_at, created_at)` — the device
 facts are nullable, captured at issuance, and `ip`/`user_agent` are
-cleared on revoke.
+cleared on revoke; `list_for_user` lazily clears all three
+(`ip`, `user_agent`, `last_seen_at`) and persists that for the caller's
+unrevoked families that are expired, while revoked families retain their
+time stamps.
 
 `nx_auth.sqlalchemy_stores` ships reference implementations plus
 `create_all(engine)`; products typically copy the mapping and add

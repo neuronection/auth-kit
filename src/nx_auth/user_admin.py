@@ -180,9 +180,13 @@ def _require_step_up(
 
 @me_router.get("/sessions")
 def list_my_sessions(
-    request: Request, principal: Principal = Depends(get_current_user)
+    request: Request,
+    response: Response,
+    principal: Principal = Depends(get_current_user),
 ) -> list[dict[str, object]]:
     kit = _kit(request)
+    response.headers["Cache-Control"] = "private, no-store"
+    response.headers["Pragma"] = "no-cache"
     return [
         _session_entry(record, principal.family_id)
         for record in kit.sessions.list_for_user(principal.user_id)
