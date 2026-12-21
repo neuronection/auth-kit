@@ -116,7 +116,7 @@ appear in the body:
 | Endpoint | Body |
 |---|---|
 | `GET /auth/me` | `PublicUser` (from the verified principal) |
-| `GET /me/sessions` | `[{ "id", "client_label", "ip", "user_agent", "last_seen_at", "created_at", "expires_at", "revoked_at", "current" }]` — `ip`/`user_agent` are cleared on revoke; `last_seen_at` moves at most once per ~5 minutes |
+| `GET /me/sessions` | `[{ "id", "client_label", "ip", "user_agent", "last_seen_at", "created_at", "expires_at", "revoked_at", "current" }]` — response is `Cache-Control: private, no-store` (with `Pragma: no-cache`); `ip`/`user_agent` are cleared on revoke; expired unrevoked families have all device facts cleared lazily; `last_seen_at` moves at most once per ~5 minutes |
 | `GET /admin/users` | `[{ "id", "email", "full_name", "is_admin", "is_active", "created_at", "activity_count" }]` |
 | `POST /admin/users/{id}/reset-password`, `force-logout`, `DELETE …` | 204, empty |
 | `PATCH /admin/instance` | `PublicUser`/state JSON + audited transition |

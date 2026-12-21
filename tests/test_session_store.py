@@ -9,6 +9,7 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
+import pytest
 from sqlalchemy import create_engine, insert
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
@@ -155,6 +156,100 @@ def test_revoke_clears_ip_and_user_agent_but_keeps_times() -> None:
     assert row.ip is None
     assert row.user_agent is None
     assert row.last_seen_at is not None
+
+
+@pytest.mark.parametrize("expired_column", ["expires_at", "absolute_expires_at"])
+def test_list_for_user_lazily_clears_expired_unrevoked_device_facts(
+    expired_column: str,
+) -> None:
+    store = _store()
+    user_id = str(uuid4())
+    now = datetime.now(UTC)
+    past = now - timedelta(minutes=1)
+    future = now + timedelta(days=7)
+    family = store.create(
+        user_id=user_id,
+        refresh_jti_hash="expired-hash",
+        expires_at=past if expired_column == "expires_at" else future,
+        absolute_expires_at=past if expired_column == "absolute_expires_at" else future,
+        client_label="laptop",
+        ip="203.0.113.7",
+        user_agent="StudyDesk/2.1",
+    )
+    before = store.get(family)
+    assert before is not None
+    assert before.last_seen_at is not None
+
+    listed = store.list_for_user(user_id)
+    assert len(listed) == 1
+    assert listed[0].id == family
+    assert listed[0].ip is None
+    assert listed[0].user_agent is None
+    assert listed[0].last_seen_at is None
+    # the lazy clear is persisted, not only masked in the returned record
+    persisted = store.get(family)
+    assert persisted is not None
+    assert persisted.ip is None
+    assert persisted.user_agent is None
+    assert persisted.last_seen_at is None
+
+
+def test_list_for_user_leaves_active_family_device_facts_intact() -> None:
+    store = _store()
+    user_id = str(uuid4())
+    now = datetime.now(UTC)
+    family = store.create(
+        user_id=user_id,
+        refresh_jti_hash="active-hash",
+        expires_at=now + timedelta(minutes=5),
+        absolute_expires_at=now + timedelta(days=7),
+        client_label="laptop",
+        ip="198.51.100.9",
+        user_agent="OldBrowser/1.0",
+    )
+    before = store.get(family)
+    assert before is not None and before.last_seen_at is not None
+
+    listed = store.list_for_user(user_id)
+    assert len(listed) == 1
+    assert listed[0].ip == "198.51.100.9"
+    assert listed[0].user_agent == "OldBrowser/1.0"
+    assert listed[0].last_seen_at == before.last_seen_at
+    persisted = store.get(family)
+    assert persisted is not None
+    assert persisted.ip == "198.51.100.9"
+    assert persisted.user_agent == "OldBrowser/1.0"
+    assert persisted.last_seen_at == before.last_seen_at
+
+
+def test_list_for_user_keeps_revoked_last_seen_even_when_time_expired() -> None:
+    store = _store()
+    user_id = str(uuid4())
+    now = datetime.now(UTC)
+    family = store.create(
+        user_id=user_id,
+        refresh_jti_hash="revoked-hash",
+        expires_at=now - timedelta(minutes=1),
+        absolute_expires_at=now - timedelta(minutes=1),
+        client_label="laptop",
+        ip="198.51.100.9",
+        user_agent="OldBrowser/1.0",
+    )
+    before = store.get(family)
+    assert before is not None and before.last_seen_at is not None
+    store.revoke(family)
+
+    listed = store.list_for_user(user_id)
+    assert len(listed) == 1
+    assert listed[0].revoked_at is not None
+    assert listed[0].ip is None
+    assert listed[0].user_agent is None
+    assert listed[0].last_seen_at == before.last_seen_at
+    persisted = store.get(family)
+    assert persisted is not None
+    assert persisted.ip is None
+    assert persisted.user_agent is None
+    assert persisted.last_seen_at == before.last_seen_at
 
 
 def test_pre_migration_row_reads_null_device_facts() -> None:

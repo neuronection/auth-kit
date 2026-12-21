@@ -93,6 +93,15 @@ def admin_actions(app: FastAPI) -> set[str]:
 # ---------------------------------------------------------------------------
 
 
+def test_me_sessions_response_is_private_no_store(app: FastAPI) -> None:
+    with TestClient(app) as client:
+        assert register(client).status_code == 201
+        response = client.get("/api/v1/me/sessions")
+        assert response.status_code == 200
+        assert response.headers["cache-control"] == "private, no-store"
+        assert response.headers["pragma"] == "no-cache"
+
+
 def test_me_sessions_list_shape_and_current(app: FastAPI) -> None:
     with TestClient(app) as client:
         created = client.post(
