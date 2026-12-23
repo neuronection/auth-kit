@@ -48,7 +48,7 @@ dev = [
 # Exact pins match the family lock; no DPoP library until the reviewed
 # decision layer lands (default off).
 native-oauth = [
-    "authlib==1.9.5",
+    "authlib==1.9.12",
     "joserfc==1.8.0",
 ]
 # plan 21 D2: the multi-process counter backend (uvicorn workers + Celery
