@@ -3,7 +3,7 @@
 DIM is the family's zero-setup desktop login: the shipped pywebview
 shell boots the local app with **no login page**, while every
 server-shaped deployment keeps full authentication.  The shell
-mechanism is cookie-based (ADR-0088): `?shell=` query secrets and the
+mechanism is cookie-based: `?shell=` query secrets and the
 legacy shell header are retired.
 
 ## The two halves

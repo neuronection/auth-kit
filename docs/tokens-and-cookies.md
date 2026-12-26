@@ -39,7 +39,7 @@ indexed lookup prefix plus a constant-time sha256 compare, and it can
 never be minted or verified through `mint_token`/`verify_token` (both
 reject it).
 
-`mcp_access` (ADR-0088 / `nx_auth.mcp_oauth`) is the closed native-device
+`mcp_access` (`nx_auth.mcp_oauth`) is the closed native-device
 MCP access token kind: an ES256 JWT (≤5 min) signed by the separate
 `McpSigningKeys` material — never a `KeyRing` key — with `iss` = configured
 public base URL, `aud` = `<issuer>/api/v1/mcp-server`, `sub`, `binding_id`,
@@ -122,7 +122,7 @@ shadowed for the refresh absolute TTL.
   `/api/v1/me/mcp-clients/exchange`) are exempt only on their no-session
   one-time-code proof branch; an authenticated shell re-arm requires the
   session cookie + `X-CSRF-Token` echo. No prefix broadening.
-- Cookie-based shell bootstrap (ADR-0088): `<prefix>shell` and
+- Cookie-based shell bootstrap: `<prefix>shell` and
   `<prefix>desktop_csp` are HttpOnly, SameSite=Strict, Secure when
   TLS/configured, path `/`, boot-bound and never persistent-unbound.
   `desktop_csp` is the marker `SecurityHeadersMiddleware` reads via

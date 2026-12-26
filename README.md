@@ -89,7 +89,7 @@ See [testing](docs/testing.md) for the shared checklist and [security](docs/secu
 | Task | Guides |
 | --- | --- |
 | Start | [Guides](docs/README.md) · [Architecture](docs/architecture.md) · [Integration](docs/integration.md) |
-| Security | [Security notes](docs/security.md) · [Tokens and cookies](docs/tokens-and-cookies.md) · [OAuth](docs/oauth.md) · [Secrets](docs/secrets.md) · [Opaque credentials](docs/opaque-credentials.md) |
+| Security | [Security notes](docs/security.md) · [Tokens and cookies](docs/tokens-and-cookies.md) · [OAuth](docs/oauth.md) · [Secrets](docs/secrets.md) · [Opaque credentials](docs/opaque-credentials.md) · [OAuth server](docs/oauth-server.md) |
 | Reference | [Identity model](docs/identity-model.md) · [Endpoints](docs/endpoints.md) · [Enforcement](docs/enforcement.md) · [Desktop mode](docs/desktop-mode.md) · [Testing](docs/testing.md) |
 <!-- NEURONECTION:DOCUMENTATION:END -->
 
