@@ -7,7 +7,7 @@ product-level cases against their mounted kit.
 ## The contract cases
 
 `CONTRACT_CASES` is the family's 24-case security checklist (family
-guideline §18 + ADR-0088 route-class/shell rows). Drift gates in every
+guideline §18 + route-class/shell rows). Drift gates in every
 product CI re-run the applicable cases as `pytest -m contract`:
 
 | # | Case |

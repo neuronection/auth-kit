@@ -45,7 +45,7 @@ product app (FastAPI)
 | `ratelimit.py` | Per-IP and per-email fixed windows, `client_ip` with trusted-proxy awareness |
 | `instance.py` | `InstanceMode`, `InstanceState`, `effective_auth_mode`, `request_transition` (admin-only mode changes) |
 | `route_classes.py` | Loads/validates vendored `contracts/api-route-classes.json`; normalization, precedence, classification seam |
-| `dim.py` | Desktop Identity Mode exchange (§11 / ADR-0088) |
+| `dim.py` | Desktop Identity Mode exchange (§11) |
 | `shell.py` | One-time `ShellBootstrapStore`, cookie shell gate, exact `/api/v1/shell/exchange`, bootstrap validation helpers |
 | `deps.py` | `authenticate_session` (the single verification path), request dependencies |
 | `enforcement.py` | `RouteClassMiddleware` + `SessionAuthMiddleware` |

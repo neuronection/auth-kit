@@ -88,7 +88,7 @@ src/nx_auth/
 │                       single-flight refresh + rotation-crash safety,
 │                       sealed token custody over atrest — transport/state/
 │                       vault are injected seams (no I/O, no provider names)
-├── mcp_oauth/          native-device/MCP authorization server (ADR-0088):
+├── mcp_oauth/          native-device/MCP authorization server:
 │                       metadata, PKCE/device grants, consent, refresh
 │                       families, separate MCP keys/JWKS, store protocols
 │                       + test-only reference stores, epoch/restore, DPoP

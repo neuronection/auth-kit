@@ -1,7 +1,6 @@
 # Native-device / MCP OAuth server (`nx_auth.mcp_oauth`)
 
-The family's native-device/MCP authorization server module (ADR-0088 / plan
-258 T2.3). It is **opt-in** and **remote default-off**:
+The family's native-device/MCP authorization server module. It is **opt-in** and **remote default-off**:
 
 - importing it requires the optional `native-oauth` extra (`authlib==1.9.5`,
   `joserfc==1.8.0`, existing `cryptography>=42`); a base install fails with a
